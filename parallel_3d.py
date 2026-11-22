@@ -28,6 +28,7 @@ already uses the bounded-init fix (`uniform_(*tension_exponent_range)`)
 that path was given.
 """
 import math
+from argparse import ArgumentParser
 from dataclasses import dataclass
 from typing import Tuple, List, Iterable
 
@@ -47,6 +48,7 @@ from modules.normalization import unit_norm
 from modules.reverb import NeuralReverb
 from modules.transfer import fft_convolve
 from modules.upsample import ensure_last_axis_length
+from sample_rate_dho import impulse_excitation, linear_recurrence, noise_excitation, sawtooth_excitation
 from util import device, count_parameters
 from util.overfit import overfit_model
 
@@ -94,6 +96,71 @@ CLAMP_OMEGA_TO_NYQUIST = True
 # damping/routing gains (x, y, z) -- mass and gain stay single scalars per
 # node, shared across all N_AXES axes.
 N_AXES = 3
+
+# the lowest frequency a node can ring at, in Hz at MIN_OMEGA_SAMPLERATE --
+# see parallel.py's identical constants for the full rationale: omega hits
+# exactly 0 wherever tension == (damping / (2 * mass)) ** 2 -- which
+# audio-rate FM, sweeping tension every sample, crosses easily -- and there
+# both the oscillator output and sqrt's gradient go NaN. Flooring omega
+# (see compute_omega) keeps both finite.
+MIN_OMEGA_HZ = 20.
+MIN_OMEGA_SAMPLERATE = 22050
+
+# where the oscillators integrate their excitation -- see parallel.py's
+# identical flag for the full rationale:
+#   'control_rate' -- `sequential` leaky-integrates the forces into an
+#                     envelope at control rate, linearly interpolated to
+#                     audio rate and multiplied by a sinusoid
+#                     (damped_harmonic_oscillator). Anything in the drive
+#                     faster than the control rate is lost.
+#   'sample_rate'  -- every node, per axis, is a true resonator, run at
+#                     audio rate as a parallel scan
+#                     (sample_rate_oscillator_3d): damping and tension
+#                     (including routed, audio-rate FM) apply per sample,
+#                     and the drive is a learned mix of audio-rate
+#                     excitations (see EXCITATIONS).
+INTEGRATOR = 'control_rate'
+
+# 'sample_rate' only: the excitations the (routed) control-rate forces can
+# drive each node with -- see parallel.py's identical flag for the full
+# rationale. parallel.py uses ONE blend/bow-frequency for the whole
+# instrument (to match the web demo's single, global excitation mode).
+# There's no web demo here, and every other physical property in this file
+# is already independent per axis with no cross-axis mixing, so each AXIS
+# instead gets its own independent blend and bow frequency, shared across
+# nodes (not per-node, for the same reason parallel.py isn't: one blend per
+# node would be a much larger, likely under-constrained, parameter space).
+EXCITATIONS = ('impulse', 'noise', 'bow')
+
+# --excitation: None (the default) learns the mixture (per axis) as
+# described above; one of EXCITATIONS instead pins every axis to that one
+# excitation (a one-hot mix), to hear each in isolation. The bow frequency
+# is still learned either way.
+FIXED_EXCITATION = None
+
+# see parallel.py's FM_LAYER_GAIN_DIRECT for the full rationale: layers
+# before the last are heard only as FM on the next layer's tension, and with
+# --integrator sample_rate their gradients are orders of magnitude smaller
+# than the last layer's, so they start this much louder (tanh still bounds
+# their output downstream, so the most FM a layer can apply is unchanged).
+# 1 turns it off. Inherited unchanged from parallel.py's direct-parameter
+# value; the 3-axis generalization may need its own retuning.
+FM_LAYER_GAIN_DIRECT = 150.
+
+
+def resolve_excitation_mix(mix: torch.Tensor) -> torch.Tensor:
+    """
+    Identical to parallel.py's resolve_excitation_mix: `mix` (softmax
+    weights, last dim len(EXCITATIONS)), or, with FIXED_EXCITATION set, a
+    one-hot mix of the same shape selecting it (cutting the learned weights
+    out of the graph entirely). Works unchanged whether `mix` carries the
+    extra N_AXES dim or not.
+    """
+    if FIXED_EXCITATION is None:
+        return mix
+    one_hot = torch.zeros_like(mix).detach()
+    one_hot[..., EXCITATIONS.index(FIXED_EXCITATION)] = 1
+    return one_hot
 
 
 def compute_tension(t: torch.Tensor) -> torch.Tensor:
@@ -160,6 +227,41 @@ class InstrumentDefinitionTensors3D:
     mics: torch.Tensor
     gains: torch.Tensor
     output_gain: torch.Tensor
+    # see EXCITATIONS: one independent blend/bow-frequency per axis, shared
+    # across nodes (not per-node, not instrument-wide across axes). Only
+    # heard with INTEGRATOR == 'sample_rate'.
+    # softmax weights over EXCITATIONS, (batch, 1, N_AXES, 3)
+    excitation_mix: torch.Tensor = None
+    # the bow frequency per axis, as a real-space tension (omega ** 2, in
+    # the same units as `tension`), (batch, 1, N_AXES, 1)
+    bow_tension: torch.Tensor = None
+
+
+@torch.jit.script
+def compute_omega(
+        tension: torch.Tensor,
+        x: torch.Tensor,
+        dt: torch.Tensor,
+        min_omega_per_sample: float,
+        clamp_to_nyquist: bool) -> torch.Tensor:
+    """
+    Identical to parallel.py's compute_omega -- a node's angular frequency,
+    sqrt(|tension - x ** 2|), floored at min_omega_per_sample / dt (see
+    MIN_OMEGA_HZ) and, if clamp_to_nyquist, capped below Nyquist. Purely
+    elementwise, so it works unchanged whether the trailing dims represent a
+    single axis or (N_AXES, n_samples). Shared by both integrators; the
+    settings are arguments because it's scripted (no module globals).
+    """
+    min_omega = min_omega_per_sample / dt
+    omega = torch.sqrt(torch.maximum(torch.abs(tension - (x ** 2)), min_omega ** 2))
+    if clamp_to_nyquist:
+        omega = torch.minimum(omega, 0.95 * math.pi / dt)
+    return omega
+
+
+def min_omega_per_sample() -> float:
+    """MIN_OMEGA_HZ in radians per sample, for compute_omega"""
+    return 2 * math.pi * MIN_OMEGA_HZ / MIN_OMEGA_SAMPLERATE
 
 
 @torch.jit.script
@@ -170,7 +272,8 @@ def damped_harmonic_oscillator(
         damping: torch.Tensor,
         tension: torch.Tensor,
         initial_displacement: torch.Tensor,
-        clamp_to_nyquist: bool
+        clamp_to_nyquist: bool,
+        min_omega_per_sample: float
 ) -> torch.Tensor:
     """
     Identical to parallel.py's damped_harmonic_oscillator -- purely
@@ -180,12 +283,7 @@ def damped_harmonic_oscillator(
     """
     x = (damping / (2 * mass))
 
-    omega = torch.sqrt(torch.abs(tension - (x ** 2)))
-
-    if clamp_to_nyquist:
-        dt = time[1] - time[0]
-        nyquist = 0.95 * math.pi / dt
-        omega = torch.minimum(omega, nyquist)
+    omega = compute_omega(tension, x, time[1] - time[0], min_omega_per_sample, clamp_to_nyquist)
 
     phi = torch.atan2(
         (x * initial_displacement),
@@ -195,6 +293,72 @@ def damped_harmonic_oscillator(
 
     z = a * energy * torch.cos(omega * time - phi)
     return z
+
+
+def sample_rate_oscillator_3d(
+        hyper: HyperParameters,
+        static: StaticTensors,
+        forces: torch.Tensor,
+        damping: torch.Tensor,
+        mass: torch.Tensor,
+        tension: torch.Tensor,
+        excitation_mix: torch.Tensor = None,
+        bow_tension: torch.Tensor = None) -> torch.Tensor:
+    """
+    The 3D generalization of parallel.py's sample_rate_oscillator -- see
+    that docstring for the full physical rationale (each node is a complex
+    one-pole filter/phasor, run as a parallel scan over sample_rate_dho's
+    linear_recurrence). Every argument gains the N_AXES axis; N_AXES
+    independent resonators run per node, with no cross-axis mixing anywhere
+    in this function either.
+
+    forces: (batch, n_nodes, N_AXES, n_frames), already routed
+    damping: (batch, n_nodes, N_AXES, n_frames), the per-control-frame decay
+        multiplier `sequential` applies
+    mass: (batch, n_nodes, 1, 1)
+    tension: (batch, n_nodes, N_AXES, 1) or (..., n_samples), modifiers
+        (tension_mod, routed FM) already applied
+    excitation_mix: (batch, 1, N_AXES, 3), softmax weights over EXCITATIONS
+        -- one blend per axis, shared across nodes (see EXCITATIONS)
+    bow_tension: (batch, 1, N_AXES, 1), the bow frequency, likewise one per axis
+    With neither given (e.g. a Layer3D run on its own), strikes only.
+    returns: (batch, n_nodes, N_AXES, n_samples)
+    """
+    n = hyper.n_samples
+    control_rate = n // hyper.n_frames
+    dt = static.time[1] - static.time[0]
+
+    strike = impulse_excitation(forces, n)
+    if excitation_mix is None:
+        drive = strike
+    else:
+        # a strike puts force ** 2 of energy into a frame; unit-variance
+        # noise under the same (interpolated) force puts ~control_rate *
+        # force ** 2, and a unit sawtooth (variance 1/3) a third of that.
+        # Scale both down to the strike's, so excitation_mix's weights
+        # compare like-for-like (see parallel.py's identical comment)
+        sustain_scale = 1 / math.sqrt(control_rate)
+        breath = noise_excitation(forces, n) * sustain_scale
+        # the bow's frequency, in the same units as the nodes' (radians per
+        # synthetic time unit, uncapped by mass), to cycles per sample.
+        # sawtooth_excitation integrates phase (in float64) and caps the
+        # rate at Nyquist; passing sample_rate=1 means "per sample"
+        bow_cycles = torch.sqrt(bow_tension) * dt / (2 * math.pi)
+        bow_cycles = bow_cycles.expand(forces.shape[0], forces.shape[1], N_AXES, 1)
+        bow = sawtooth_excitation(forces, bow_cycles, sample_rate=1, n=n) * (math.sqrt(3) * sustain_scale)
+        drive = torch.einsum(
+            'bcatm,bcam->bcat', torch.stack([strike, breath, bow], dim=-1), excitation_mix)
+    drive = drive / mass
+
+    alpha = -torch.log(torch.clamp(damping, 1e-6, 1.)) / control_rate
+    alpha = interpolate_last_axis(alpha, desired_size=n)
+
+    x = static.damping / (2 * mass)
+    omega = compute_omega(tension, x, dt, min_omega_per_sample(), CLAMP_OMEGA_TO_NYQUIST)
+
+    alpha, omega_per_sample = torch.broadcast_tensors(alpha, omega * dt)
+    z = linear_recurrence(torch.complex(-alpha, omega_per_sample), drive)
+    return z.real + (x / omega) * z.imag
 
 
 @torch.jit.script
@@ -273,8 +437,9 @@ def execute_parallel_layer_3d(
     # so it broadcasts across the new N_AXES dim
     mass = instrument.mass[..., None] * hyper.mass_coeff
 
-    energy = sequential(forces / mass, d)
-    energy = interpolate_last_axis(energy, desired_size=hyper.n_samples)
+    if INTEGRATOR == 'control_rate':
+        energy = sequential(forces / mass, d)
+        energy = interpolate_last_axis(energy, desired_size=hyper.n_samples)
 
     # instrument.tension: (batch, n_nodes, N_AXES) -- one independent
     # tension (and so pitch) per axis. Modifiers still accumulate in
@@ -302,15 +467,28 @@ def execute_parallel_layer_3d(
     if log_modifier is not None:
         tension = tension * compute_tension(log_modifier)
 
-    x3d = damped_harmonic_oscillator(
-        energy=energy,
-        time=static.time,
-        mass=mass,
-        damping=static.damping,
-        tension=tension,
-        initial_displacement=static.initial_displacement,
-        clamp_to_nyquist=CLAMP_OMEGA_TO_NYQUIST,
-    )
+    if INTEGRATOR == 'sample_rate':
+        x3d = sample_rate_oscillator_3d(
+            hyper=hyper,
+            static=static,
+            forces=forces,
+            damping=d,
+            mass=mass,
+            tension=tension,
+            excitation_mix=instrument.excitation_mix,
+            bow_tension=instrument.bow_tension,
+        )
+    else:
+        x3d = damped_harmonic_oscillator(
+            energy=energy,
+            time=static.time,
+            mass=mass,
+            damping=static.damping,
+            tension=tension,
+            initial_displacement=static.initial_displacement,
+            clamp_to_nyquist=CLAMP_OMEGA_TO_NYQUIST,
+            min_omega_per_sample=min_omega_per_sample(),
+        )
 
     # project each node's 3D (x, y, z) displacement back down to the single
     # scalar "pickup" signal the rest of this pipeline expects, via the new,
@@ -425,7 +603,16 @@ class Layer3D(nn.Module):
             forces: torch.Tensor,
             tension_modifier: torch.Tensor = None,
             damp_mod: torch.Tensor = None,
-            tension_mod: torch.Tensor = None) -> torch.Tensor:
+            tension_mod: torch.Tensor = None,
+            excitation_mix: torch.Tensor = None,
+            bow_tension: torch.Tensor = None) -> torch.Tensor:
+        """
+        excitation_mix: (1, 1, N_AXES, len(EXCITATIONS)) softmax weights, and
+        bow_tension: (1, 1, N_AXES, 1), the instrument-wide (per axis)
+            excitation shared by every layer
+            (LayerController3D.excitation_logits/bow_t_raw); only heard with
+            INTEGRATOR == 'sample_rate'
+        """
 
         hyper = HyperParameters(
             n_samples=self.n_samples,
@@ -454,7 +641,9 @@ class Layer3D(nn.Module):
             damping=self.damp,
             mics=self.mics,
             gains=self.gain,
-            output_gain=self.output_gain
+            output_gain=self.output_gain,
+            excitation_mix=excitation_mix,
+            bow_tension=bow_tension,
         )
 
         x, _ = execute_parallel_layer_3d(
@@ -514,9 +703,30 @@ class LayerController3D(nn.Module):
                 n_filter_taps=n_filter_taps)
             for _ in range(self.n_layers)
         ])
+        # only the last layer is mixed into the output; the rest are heard
+        # as FM, so start them louder (see FM_LAYER_GAIN_DIRECT)
+        if INTEGRATOR == 'sample_rate':
+            with torch.no_grad():
+                for layer in self.layers[:-1]:
+                    layer.gain.mul_(FM_LAYER_GAIN_DIRECT)
 
         self.mix = nn.Parameter(torch.zeros(
             self.n_layers).uniform_(-0.01, 0.01))
+
+        # one excitation blend and bow frequency per axis, shared by every
+        # layer (see EXCITATIONS): logits, starting as an even blend, and a
+        # log10 tension somewhere in the nodes' range
+        self.excitation_logits = nn.Parameter(torch.zeros(1, 1, N_AXES, len(EXCITATIONS)))
+        self.bow_t_raw = nn.Parameter(torch.zeros(
+            1, 1, N_AXES, 1).uniform_(*TENSION_EXPONENT_RANGE))
+
+    def excitation_mix(self) -> torch.Tensor:
+        """
+        (1, 1, N_AXES, len(EXCITATIONS)) excitation weights: the learned
+        softmax, or one-hot when pinned with --excitation (see
+        FIXED_EXCITATION)
+        """
+        return resolve_excitation_mix(torch.softmax(self.excitation_logits, dim=-1))
 
     @property
     def total_params(self):
@@ -597,6 +807,9 @@ class LayerController3D(nn.Module):
         dm = self.materialize_damping_mod()
         tension_mod = self.materialize_tension_mod()
 
+        excitation_mix = self.excitation_mix()
+        bow_tension = compute_tension(self.bow_t_raw)
+
         tm = None
         outputs = []
         for i, layer in enumerate(self.layers):
@@ -605,7 +818,9 @@ class LayerController3D(nn.Module):
                 forces=sparse_forces,
                 tension_modifier=tm,
                 damp_mod=dm,
-                tension_mod=tension_mod
+                tension_mod=tension_mod,
+                excitation_mix=excitation_mix,
+                bow_tension=bow_tension,
             )
             outputs.append(tm)
 
@@ -660,7 +875,8 @@ def overfit_osc_3d(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int):
             iteration: int,
             loggers: List[conjure.Conjure],
             model: LayerController3D,
-            optim: Optimizer):
+            optim: Optimizer,
+            _: torch.Tensor):
 
         print('N PARAMS', model.total_params)
 
@@ -678,6 +894,12 @@ def overfit_osc_3d(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int):
             f = f.reshape(f.shape[0], -1, f.shape[-1])
             f = f / (f.max() + 1e-12)
             frce_logger(f)
+
+            if INTEGRATOR == 'sample_rate':
+                # the learned attack/excitation mixture per axis (softmax of
+                # excitation_logits, in EXCITATIONS order: impulse, noise, bow)
+                mix = model.excitation_mix().detach().reshape(N_AXES, -1).cpu()
+                print(f'excitation_mix (impulse, noise, bow) per axis: {mix.tolist()}')
 
     def model_eval(model: LayerController3D, _, target: torch.Tensor):
 
@@ -702,6 +924,24 @@ def overfit_osc_3d(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int):
 
 
 if __name__ == '__main__':
+
+    parser = ArgumentParser()
+    parser.add_argument(
+        '--integrator', choices=['control_rate', 'sample_rate'], default=INTEGRATOR,
+        help='where the oscillators integrate their excitation (see INTEGRATOR)')
+    parser.add_argument(
+        '--excitation', choices=EXCITATIONS, default=None,
+        help='--integrator sample_rate only: pin every axis\' excitation mix to this one '
+             'excitation (one-hot) instead of learning it; the bow frequency is still learned '
+             '(see FIXED_EXCITATION)')
+    args = parser.parse_args()
+
+    # module scope, so this rebinds the global every function reads
+    INTEGRATOR = args.integrator
+    FIXED_EXCITATION = args.excitation
+    if FIXED_EXCITATION is not None and INTEGRATOR != 'sample_rate':
+        print(f'warning: --excitation {FIXED_EXCITATION} has no effect without --integrator sample_rate')
+
     overfit_osc_3d(
         n_nodes=N_NODES,
         n_samples=2 ** 17,

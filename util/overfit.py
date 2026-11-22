@@ -50,6 +50,7 @@ def overfit_model(
         training_loop_hook: TrainingLoopHook = default_training_loop_hook,
         model_eval: ModelEval = default_model_eval,
         device=device,
+        web_components_version='0.0.101',
         port: int = 9999):
 
     target = get_one_audio_segment(n_samples).to(device)
@@ -70,7 +71,7 @@ def overfit_model(
         [t, r, *other_loggers],
         port=port,
         n_workers=1,
-        web_components_version='0.0.101')
+        web_components_version=web_components_version)
 
     t(max_norm(target))
 

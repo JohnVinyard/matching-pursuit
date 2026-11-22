@@ -41,6 +41,9 @@ from sample_rate_dho import impulse_excitation, linear_recurrence, noise_excitat
 
 Solution = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
+
+WEB_COMPONENTS_VERSION = '0.0.102'
+
 MASS_COEFF = 1
 BASE_RESONANCE = 0.02
 FORWARD_FORCE = False
@@ -117,7 +120,7 @@ DAMP_MOD_SCALE = 0.001
 #                     pooled via the same latents/latents_attn heads.
 # 'conv' and 'transformer' are otherwise drop-in replacements for each
 # other and for 'unet'.
-ENCODER_ARCH = 'conv'
+ENCODER_ARCH = 'transformer'
 
 TRANSFORMER_N_LAYERS = 6
 TRANSFORMER_N_HEADS = 4
@@ -138,14 +141,14 @@ TRANSFORMER_LEVEL_MODE = 'relative'
 # ENCODER_ARCH is 'unet', since that path has no attn/latents_attn at all.
 USE_ATTENTION_NORM = True
 
-N_NODES = 16
+N_NODES = 32
 
 # analysis arch
 DO_NORM = False
 
 
 # sparse
-SPARSIFY = True
+SPARSIFY = False
 SOFT_SPARSE = False
 SPARSITY_LOSS_COEFF = 1
 N_TO_KEEP = 128
@@ -243,6 +246,25 @@ INTEGRATOR = 'control_rate'
 # reproduces all three excitations: a press strikes, holding drives noise
 # and bow (see encode_share_state_url).
 EXCITATIONS = ('impulse', 'noise', 'bow')
+
+# --excitation: None (the default) learns the mixture as described above;
+# one of EXCITATIONS instead pins it to that one excitation (a one-hot mix),
+# to hear each in isolation.  The bow frequency is still learned either way,
+# and share links carry the pinned mix.
+FIXED_EXCITATION = None
+
+
+def resolve_excitation_mix(mix: torch.Tensor) -> torch.Tensor:
+    """
+    `mix` (softmax weights, last dim len(EXCITATIONS)), or, with
+    FIXED_EXCITATION set, a one-hot mix of the same shape selecting it
+    (cutting the learned weights out of the graph entirely)
+    """
+    if FIXED_EXCITATION is None:
+        return mix
+    one_hot = torch.zeros_like(mix).detach()
+    one_hot[..., EXCITATIONS.index(FIXED_EXCITATION)] = 1
+    return one_hot
 
 # if True, InstrumentAutoencoder starts each hypernetwork head at a plausible
 # operating point (see InstrumentHyperNetwork.init_operating_point), by
@@ -1074,7 +1096,7 @@ class InstrumentAutoencoder(nn.Module):
         EXCITATIONS): softmax weights, (batch, 1, len(EXCITATIONS)), and bow
         tension, (batch, 1, 1)
         """
-        mix = torch.softmax(self.excitation_mix(latents), dim=-1)[:, None, :]
+        mix = resolve_excitation_mix(torch.softmax(self.excitation_mix(latents), dim=-1)[:, None, :])
         bow_tension = compute_tension(self.to_bow_tension(latents))[:, None, :]
         return mix, bow_tension
 
@@ -1910,6 +1932,13 @@ class LayerController(nn.Module):
         # once as the very last step before the final audio is returned
         self.final_gain = nn.Parameter(torch.zeros(1).uniform_(0.5, 1.5))
 
+    def excitation_mix(self) -> torch.Tensor:
+        """
+        (1, 1, len(EXCITATIONS)) excitation weights: the learned softmax, or
+        one-hot when pinned with --excitation (see FIXED_EXCITATION)
+        """
+        return resolve_excitation_mix(torch.softmax(self.excitation_logits, dim=-1))
+
     @property
     def total_params(self):
         return \
@@ -1991,7 +2020,7 @@ class LayerController(nn.Module):
         dm = self.materialize_damping_mod()
         tension_mod = self.materialize_tension_mod()
 
-        excitation_mix = torch.softmax(self.excitation_logits, dim=-1)
+        excitation_mix = self.excitation_mix()
         bow_tension = compute_tension(self.bow_t_raw)
 
         tm = None
@@ -2377,7 +2406,7 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_
     ],
         port=9998,
         n_workers=1,
-        web_components_version='0.0.101'
+        web_components_version='0.0.102'
     )
 
     optim = Adam(analysis_model.parameters(), lr=LEARNING_RATE)
@@ -2474,7 +2503,7 @@ def self_supervised(batch_size: int, n_nodes: int, n_samples: int, n_layers: int
     ],
         port=9998,
         n_workers=1,
-        web_components_version='0.0.101'
+        web_components_version='0.0.102'
     )
 
     optim = Adam(analysis_model.parameters(), lr=LEARNING_RATE)
@@ -2599,7 +2628,7 @@ def self_supervised_only(batch_size: int, n_nodes: int, n_samples: int, n_layers
     ],
         port=9998,
         n_workers=1,
-        web_components_version='0.0.101'
+        web_components_version='0.0.102'
     )
 
     optim = Adam(analysis_model.parameters(), lr=LEARNING_RATE)
@@ -2879,8 +2908,9 @@ def _layer_web_nodes(
 
 def encode_share_state_url(controller: 'LayerController', samplerate: int = 22050) -> str:
     """
-    Builds a `?p=...` query string (the fragment main.js's buildShareUrl
-    appends to the page URL) encoding `controller`'s current instrument, in
+    Builds a `#p=...` URL fragment (what main.js's buildShareUrl appends to
+    the page URL; fragments never reach the server, so its URL length
+    limits don't apply -- main.js still reads old `?p=` links too) encoding `controller`'s current instrument, in
     the exact binary layout main.js's encodeShareState produces. Assumes
     exactly 2 layers (layer 1 = FM modulator, layer 2 = the only audible
     one), matching the web demo's topology, and the direct (non-dictionary)
@@ -2933,7 +2963,7 @@ def encode_share_state_url(controller: 'LayerController', samplerate: int = 2205
         if force_scale <= 0:
             force_scale = 1.0 / SHARE_STRIKE_PEAK
 
-        excitation_mix = torch.softmax(controller.excitation_logits.reshape(-1), dim=-1).tolist()
+        excitation_mix = controller.excitation_mix().reshape(-1).tolist()
         # sample_rate_oscillator's bow rate, sqrt(bow_tension) * dt / (2 pi)
         # cycles per sample
         bow_hz = math.sqrt(compute_tension(controller.bow_t_raw).item()) * ratio / (2 * math.pi)
@@ -3012,7 +3042,7 @@ def encode_share_state_url(controller: 'LayerController', samplerate: int = 2205
                 body += struct.pack('<h', _share_quantize_i16(v, scale))
 
     encoded = base64.urlsafe_b64encode(bytes(body)).decode('ascii').rstrip('=')
-    return f'?p={encoded}'
+    return f'#p={encoded}'
 
 
 def _copy_to_clipboard(text: str) -> bool:
@@ -3044,7 +3074,7 @@ SHARE_HTML_DEFAULT_BASE_URL = 'https://blog.cochlea.xyz/dho-synth'
 def _write_share_html(query: str, iteration: int, path: str = SHARE_HTML_PATH) -> None:
     """
     (Over)writes a tiny standalone HTML page with a clickable link to the web
-    demo loaded with `query` (a `?p=...` string from encode_share_state_url).
+    demo loaded with `query` (a `#p=...` string from encode_share_state_url).
     The base URL is editable via a text input; the link's displayed text is
     an abbreviated form of the full URL, with a QR code (via the
     qrcode-generator CDN script) for opening it on a phone.
@@ -3072,7 +3102,7 @@ def _write_share_html(query: str, iteration: int, path: str = SHARE_HTML_PATH) -
   const base = document.getElementById('base');
   const link = document.getElementById('link');
   function abbreviate(url) {{
-    const i = url.indexOf('?p=');
+    const i = url.indexOf('#p=');
     const head = url.slice(0, i + 3);
     const p = url.slice(i + 3);
     return p.length <= 24 ? url : head + p.slice(0, 12) + '\\u2026' + p.slice(-8);
@@ -3121,6 +3151,11 @@ def signed_control_image(x: torch.Tensor) -> torch.Tensor:
     return torch.cat([torch.relu(x), torch.relu(-x)], dim=1)
 
 
+# how many of the most recent excitation mixes overfit_osc's `excitation`
+# logger shows
+EXCITATION_HISTORY = 100
+
+
 def overfit_osc(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, share_html: bool = False):
 
     control_rate = 512
@@ -3164,7 +3199,22 @@ def overfit_osc(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, sha
             IdentitySerializer(),
             IdentityDeserializer())
 
-        return [frce, dmod, tmod, rnd]
+        # the learned attack/excitation mixture's recent history, as a
+        # (EXCITATION_HISTORY, 3) matrix (one column per EXCITATIONS entry),
+        # displayed like the forces -- see training_loop_hook
+        excite, = conjure.loggers(
+            ['excitation'],
+            SupportedContentType.Spectrogram.value,
+            lambda x: x.data.cpu().numpy(),
+            collection,
+            NumpySerializer(),
+            NumpyDeserializer())
+
+        return [frce, dmod, tmod, rnd, excite]
+
+    # the last EXCITATION_HISTORY excitation mixes, oldest first, zero-padded
+    # until training has run that many iterations
+    excitation_history = torch.zeros(EXCITATION_HISTORY, len(EXCITATIONS))
 
     def training_loop_hook(
             iteration: int,
@@ -3172,6 +3222,7 @@ def overfit_osc(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, sha
             model: LayerController,
             optim: Optimizer,
             target: torch.Tensor):
+        nonlocal excitation_history
 
         # params_count = count_parameters(model)
         print('N PARAMS', model.total_params)
@@ -3182,7 +3233,7 @@ def overfit_osc(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, sha
         #         g['lr'] = LEARNING_RATE
 
         # in logger_factory's order
-        frce_logger, dmod_logger, tmod_logger, rnd_logger = loggers
+        frce_logger, dmod_logger, tmod_logger, rnd_logger, excite_logger = loggers
 
         with torch.no_grad():
             # highly-sparse (4-16 events) random control signal, to sanity
@@ -3204,6 +3255,13 @@ def overfit_osc(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, sha
             print(
                 f'damp_mod max |.| {dm.abs().max().item():.3g} ({int((dm != 0).sum())} nonzero), '
                 f'tension_mod max |.| {tm.abs().max().item():.3g} ({int((tm != 0).sum())} nonzero)')
+
+            # the learned attack/excitation mixture (softmax of
+            # excitation_logits, in EXCITATIONS order: impulse, noise, bow),
+            # pushed onto the end of the history, dropping the oldest row
+            mix = model.excitation_mix().detach().reshape(1, -1).cpu()
+            excitation_history = torch.cat([excitation_history[1:], mix], dim=0)
+            excite_logger(excitation_history)
 
         if iteration > 0 and iteration % SHARE_EXPORT_EVERY == 0:
             try:
@@ -3236,6 +3294,7 @@ def overfit_osc(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, sha
         collection_name='parallel',
         logger_factory=logger_factory,
         training_loop_hook=training_loop_hook,
+        web_components_version=WEB_COMPONENTS_VERSION,
         learning_rate=LEARNING_RATE,
         port=9998
     )
@@ -3293,6 +3352,10 @@ if __name__ == '__main__':
         '--integrator', choices=['control_rate', 'sample_rate'], default=INTEGRATOR,
         help='where the oscillators integrate their excitation (see INTEGRATOR)')
     parser.add_argument(
+        '--excitation', choices=EXCITATIONS, default=None,
+        help='--integrator sample_rate only: pin the excitation mix to this one excitation '
+             '(one-hot) instead of learning it; the bow frequency is still learned (see FIXED_EXCITATION)')
+    parser.add_argument(
         '--share-html', action='store_true',
         help=f'overfit_direct only: (over)write {SHARE_HTML_PATH} with a clickable share link each time one is exported')
 
@@ -3301,6 +3364,9 @@ if __name__ == '__main__':
     # module scope, so this rebinds the global every function reads
     USE_REVERB = not args.no_reverb
     INTEGRATOR = args.integrator
+    FIXED_EXCITATION = args.excitation
+    if FIXED_EXCITATION is not None and INTEGRATOR != 'sample_rate':
+        print(f'warning: --excitation {FIXED_EXCITATION} has no effect without --integrator sample_rate')
 
     n_to_keep = N_TO_KEEP
 
