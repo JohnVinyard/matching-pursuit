@@ -19,6 +19,11 @@
 //   phase[n]    = phase[n-1] + omega * dt                       // integrated, not omega * absolute time
 //   z           = (1 / cos(phi)) * energy * cos(phase - phi)
 //
+// The last line is evaluated as the algebraically identical
+//   z = energy * (cos(phase) + (shapeAlpha / omega) * sin(phase))
+// (expand cos(phase - phi) and use tan(phi) = shapeAlpha / omega), which
+// needs no atan2, cos(phi) or division by it.
+//
 // `decayCoef` is derived from a continuous-time decay rate (1/sec) so envelope
 // timing stays correct regardless of sample rate, unlike the training code's
 // synthetic, clip-length-relative time axis. Likewise, phase is integrated
@@ -37,67 +42,41 @@
 // passed through its own gain + tanh (`torch.tanh(x * instrument.gains[...,
 // None])`) before being summed into the output -- filter and nonlinearity are
 // both per-node, not single stages applied to the mix.
+//
+// Performance structure. process() works on a whole render quantum at a
+// time, node by node, rather than sample by sample across all nodes:
+//   1. every layer-1 node is run for the whole block (layer 1 depends on
+//      nothing but its own controls), then FIR-filtered as a block;
+//   2. layer 1's output is routed into layer 2's tension as one
+//      (n2 x n1) @ (n1 x block) product;
+//   3. every layer-2 node is run for the whole block -- layer-2 nodes don't
+//      depend on each other, only on the routed tension from step 2.
+// Layer 1 has no audio-rate modulation, so whenever its gesture controls
+// (damping/tension-mod strips) are settled, its decay, omega and per-sample
+// phase rotation are constant over the block: they're computed once and the
+// sample loop is transcendental-free (a 2x2 phasor rotation). While a
+// gesture's smoothing is still moving, the exact per-sample path runs
+// instead. All per-node state lives in flat typed arrays (see Layer).
 
 const FILTER_TAPS = 32;
 
-class Node {
-  constructor() {
-    this.mass = 1;
-    this.tensionExp = 5;
-    this.tensionMod = 0;
-    this.dampLambda = 2;
-    this.dampMod = 0;
-    this.excitationGain = 1;
-    // per-node gain feeding a tanh saturation, matching `instrument.gains` /
-    // `torch.tanh(x * instrument.gains[..., None])` in parallel.py -- applied
-    // to each node's own output *before* summing, not as one final limiter.
-    this.gain = 1;
-    this.energy = 0;
-    // running phase accumulator (see stepNode) rather than omega * absolute
-    // time -- keeps the waveform continuous across any change in omega.
-    this.phase = 0;
-
-    // identity filter (all-zero except tap 0) and dry-only mix by default,
-    // so an un-randomized node passes its signal through unchanged.
-    this.filterTaps = new Float32Array(FILTER_TAPS);
-    this.filterTaps[0] = 1;
-    this.filterMix = [1, 0]; // [dry, filtered]
-    this.filterHistory = new Float32Array(FILTER_TAPS);
-    this.filterPos = 0;
-
-    // 'resonator' engine state (see stepResonator): the complex phasor z,
-    // and any strike force waiting to be added on the next sample
-    this.zr = 0;
-    this.zi = 0;
-    this.pendingDrive = 0;
-  }
-}
-
-function makeNodes(n) {
-  const nodes = [];
-  for (let i = 0; i < n; i++) nodes.push(new Node());
-  return nodes;
-}
-
-// Converts a router sent from the main thread (array-of-arrays, row k =
-// target node k's weights over source nodes j) into a flat, row-major
-// Float32Array -- avoids the extra indirection/bounds-check layer V8 pays on
-// nested arrays, and matches the layout process() indexes into.
-function flattenRouter(rows, nRows, nCols) {
-  const flat = new Float32Array(nRows * nCols);
-  if (!rows) return flat;
-  for (let k = 0; k < nRows; k++) {
-    const row = rows[k];
-    if (!row) continue;
-    for (let j = 0; j < nCols; j++) flat[k * nCols + j] = row[j] || 0;
-  }
-  return flat;
-}
+const LN10 = Math.LN10;
+const TWO_PI = 2 * Math.PI;
 
 // Guard against the phi -> +-90deg singularity (1/cos(phi) blowing up) that
 // can occur near critical damping -- an existing property of the closed-form
-// solution, not something introduced here.
+// solution, not something introduced here.  With r = shapeAlpha / omega,
+// cos(phi) = 1 / sqrt(1 + r^2), so |cos(phi)| < MIN_COS_PHI exactly when
+// r^2 > MIN_COS_PHI_R2; only then does the clamp need computing.
 const MIN_COS_PHI = 1e-3;
+const MIN_COS_PHI_R2 = 1 / (MIN_COS_PHI * MIN_COS_PHI) - 1;
+
+// The amplitude correction the MIN_COS_PHI clamp implies for the
+// cos + r * sin form: (cos(phi) / MIN_COS_PHI) when clamped, else 1.
+function phiClampScale(r) {
+  const r2 = r * r;
+  return r2 > MIN_COS_PHI_R2 ? 1 / (MIN_COS_PHI * Math.sqrt(1 + r2)) : 1;
+}
 
 // Per-node excitation (and, separately, damping-boost) weights are driven
 // spatially from the main thread -- clicking/tapping/sweeping the bottom half
@@ -106,6 +85,10 @@ const MIN_COS_PHI = 1e-3;
 // AudioParam. Both are smoothed here with a short one-pole filter to avoid
 // zipper clicks when the target vector jumps between messages.
 const WEIGHT_SMOOTHING_TAU = 0.003;
+
+// A gesture weight within this of its target is snapped to it, so the
+// node's coefficients become constant and it can take the fast block path.
+const SETTLE_EPS = 1e-6;
 
 // Additional decay rate (1/sec) added at full press-weight when the top
 // "increase damping" zone targets a node -- large enough to noticeably
@@ -138,6 +121,22 @@ const TENSION_MOD_MAX = 0.2;
 //     breath/turbulence model (wind instruments).
 const STRIKE_ENERGY_SCALE = 3;
 const PULSE_ENERGY_SCALE = 0.4;
+
+// How a node's routed control force becomes its per-sample drive (see
+// fillDrive): the excitation modes above, plus the resonator engine's
+// trained strike/noise/bow mix.
+const DRIVE_NONE = 0;
+const DRIVE_SUSTAINED = 1;
+const DRIVE_NOISE = 2;
+const DRIVE_PULSE = 3;
+const DRIVE_RESONATOR = 4;
+
+function driveModeFor(excitationMode) {
+  if (excitationMode === 'sustained') return DRIVE_SUSTAINED;
+  if (excitationMode === 'noise') return DRIVE_NOISE;
+  if (excitationMode === 'pulse') return DRIVE_PULSE;
+  return DRIVE_NONE; // 'impulse': strikes only
+}
 
 // Engines -- which model the processor runs, set per instrument via
 // setParams' `engine` (see defaultEngine):
@@ -176,8 +175,19 @@ function defaultEngine() {
 
 // parallel.py's MIN_OMEGA_HZ: the lowest frequency a node rings at
 const MIN_OMEGA_HZ = 20;
+const MIN_OMEGA = TWO_PI * MIN_OMEGA_HZ;
 // parallel.py caps omega at 0.95 of its own (training) Nyquist
 const MAX_OMEGA_FRACTION = 0.95;
+
+// A node's angular frequency in rad/s: sqrt(|tension - shapeAlpha^2|),
+// floored at MIN_OMEGA_HZ and capped below Nyquist -- parallel.py's
+// compute_omega.  Trained engines cap at the *training* run's Nyquist,
+// since the model never heard anything above it (and running a node
+// above the playback Nyquist would alias); see process()'s maxOmega.
+function nodeOmega(tensionExp, shapeAlpha2, maxOmega) {
+  const omega = Math.sqrt(Math.abs(Math.exp(LN10 * tensionExp) - shapeAlpha2));
+  return omega < MIN_OMEGA ? MIN_OMEGA : omega > maxOmega ? maxOmega : omega;
+}
 
 // the polyBLEP correction for a unit step at phase 0 (sample_rate_dho.poly_blep)
 function polyBlep(t, dt) {
@@ -198,9 +208,9 @@ function polyBlep(t, dt) {
 // low-pass by construction, see compute_filters) to the playback rate,
 // scaled by 1 / ratio so the passband gain stays the same.
 function resampleTaps(taps, ratio) {
-  if (Math.abs(ratio - 1) < 1e-6) return Float32Array.from(taps);
+  if (Math.abs(ratio - 1) < 1e-6) return Float64Array.from(taps);
   const m = Math.max(1, Math.round(taps.length * ratio));
-  const out = new Float32Array(m);
+  const out = new Float64Array(m);
   for (let t = 0; t < m; t++) {
     const pos = t / ratio;
     const i = Math.floor(pos);
@@ -215,7 +225,9 @@ function resampleTaps(taps, ratio) {
 // Training never produced anything above its own Nyquist (FM sidebands
 // above it alias back down there), so when playing faster than the
 // training rate, a trained instrument's output is low-passed there: a
-// 4th-order Butterworth, as two biquads.  null when not needed.
+// 4th-order Butterworth, as two biquads.  null when not needed.  (main.js
+// runs the AudioContext at the training rate for trained instruments when
+// the browser allows, in which case this is never needed.)
 const BUTTERWORTH_Q = [0.5412, 1.3066];
 function makeOutputFilter(engine) {
   if (engine.type === 'legacy' || sampleRate <= engine.trainSampleRate * 1.01) return null;
@@ -231,17 +243,6 @@ function makeOutputFilter(engine) {
     };
   });
 }
-function applyOutputFilter(stages, x) {
-  if (!stages) return x;
-  for (const st of stages) {
-    // transposed direct form II
-    const y = st.b0 * x + st.s1;
-    st.s1 = st.b1 * x - st.a1 * y + st.s2;
-    st.s2 = st.b2 * x - st.a2 * y;
-    x = y;
-  }
-  return x;
-}
 
 // Linear below LIMIT_KNEE, then a tanh shoulder up to 1: a safety limiter
 // for the trained engines' output, which (unlike legacy's per-node-average
@@ -253,6 +254,116 @@ function softLimit(x) {
   if (a <= LIMIT_KNEE) return x;
   const y = LIMIT_KNEE + (1 - LIMIT_KNEE) * Math.tanh((a - LIMIT_KNEE) / (1 - LIMIT_KNEE));
   return x < 0 ? -y : y;
+}
+
+// One layer's nodes, as flat per-node arrays (structure-of-arrays) rather
+// than one object per node.
+class Layer {
+  constructor(n) {
+    this.n = n;
+    // parameters
+    this.mass = new Float64Array(n).fill(1);
+    this.tensionExp = new Float64Array(n).fill(5);
+    this.tensionMod = new Float64Array(n);
+    this.dampLambda = new Float64Array(n).fill(2);
+    this.dampMod = new Float64Array(n);
+    this.excitationGain = new Float64Array(n).fill(1);
+    // per-node gain feeding a tanh saturation, matching `instrument.gains` /
+    // `torch.tanh(x * instrument.gains[..., None])` in parallel.py -- applied
+    // to each node's own output *before* summing, not as one final limiter.
+    this.gain = new Float64Array(n).fill(1);
+
+    // oscillator state: the envelope engines' energy and running phase
+    // (kept in (-pi, pi]), the 'resonator' engine's complex phasor z, and
+    // any strike force waiting to be added on its next sample
+    this.energy = new Float64Array(n);
+    this.phase = new Float64Array(n);
+    this.zr = new Float64Array(n);
+    this.zi = new Float64Array(n);
+    this.pendingDrive = new Float64Array(n);
+
+    // control smoothing: the routed force (see recomputeRoutedForce), and
+    // the damping / tension-mod gesture strips, each target + current value
+    this.routedForceTarget = new Float64Array(n);
+    this.routedForce = new Float64Array(n);
+    this.dampTarget = new Float64Array(n);
+    this.damp = new Float64Array(n);
+    this.tensionTarget = new Float64Array(n);
+    this.tension = new Float64Array(n);
+
+    // FIR filters.  Each node's raw taps and dry/filtered mix are kept as
+    // given, and folded into one effective kernel (mix[1] * taps, plus
+    // mix[0] on tap 0) stored row-major in `taps`, n x M, zero-padded to
+    // the longest node's length.  `firLen` is each row's length up to its
+    // last nonzero tap (1 for a dry-only node).  The history is a doubled
+    // ring buffer -- each sample written at pos and pos + M -- so the
+    // convolution reads M contiguous values with no wraparound.
+    // identity filter (all-zero except tap 0) and dry-only mix by default,
+    // so an un-randomized node passes its signal through unchanged.
+    this.rawTaps = [];
+    for (let i = 0; i < n; i++) {
+      const t = new Float64Array(FILTER_TAPS);
+      t[0] = 1;
+      this.rawTaps.push(t);
+    }
+    this.mixDry = new Float64Array(n).fill(1);
+    this.mixWet = new Float64Array(n);
+    this.M = 0;
+    this.rebuildFilters(null);
+  }
+
+  // Rebuilds the folded kernels; clears the history of each node in
+  // `changed` (a Set of indices whose taps were replaced), or all of it
+  // when null or when the kernel width changes.
+  rebuildFilters(changed) {
+    const n = this.n;
+    let M = 1;
+    for (let i = 0; i < n; i++) M = Math.max(M, this.rawTaps[i].length);
+    if (M !== this.M || !changed) {
+      this.M = M;
+      this.hist = new Float64Array(n * 2 * M);
+      this.pos = new Int32Array(n);
+    } else {
+      for (const i of changed) {
+        this.hist.fill(0, i * 2 * M, (i + 1) * 2 * M);
+        this.pos[i] = 0;
+      }
+    }
+    this.taps = new Float64Array(n * M);
+    this.firLen = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+      const raw = this.rawTaps[i];
+      const base = i * M;
+      let len = 0;
+      for (let t = 0; t < raw.length; t++) {
+        const v = this.mixWet[i] * raw[t] + (t === 0 ? this.mixDry[i] : 0);
+        this.taps[base + t] = v;
+        if (v !== 0) len = t + 1;
+      }
+      this.firLen[i] = len;
+    }
+  }
+
+  silence() {
+    this.energy.fill(0);
+    this.zr.fill(0);
+    this.zi.fill(0);
+    this.pendingDrive.fill(0);
+  }
+}
+
+// Converts a router sent from the main thread (array-of-arrays, row k =
+// target node k's weights over source nodes j) into a flat, row-major
+// Float32Array, the layout process() indexes into.
+function flattenRouter(rows, nRows, nCols) {
+  const flat = new Float32Array(nRows * nCols);
+  if (!rows) return flat;
+  for (let k = 0; k < nRows; k++) {
+    const row = rows[k];
+    if (!row) continue;
+    for (let j = 0; j < nCols; j++) flat[k * nCols + j] = row[j] || 0;
+  }
+  return flat;
 }
 
 class DHOProcessor extends AudioWorkletProcessor {
@@ -307,51 +418,7 @@ class DHOProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
 
-    this.n1 = 8;
-    this.n2 = 8;
-    this.layer1 = makeNodes(this.n1);
-    this.layer2 = makeNodes(this.n2);
-    // Routing matrices are flat, row-major Float32Arrays (row k = target
-    // node k's weights over source nodes j, i.e. router[k * nCols + j])
-    // rather than arrays-of-arrays -- see flattenRouter.
-    // tensionRouter: influence of layer1 node j's output on layer2 node k's tension
-    this.tensionRouter = new Float32Array(this.n2 * this.n1);
-    // forceRouter1: layer 1's own self-routing -- how much raw control
-    // weight j (the same weight every layer routes from) drives layer-1
-    // node k's own excitation. Mirrors parallel.py, where *every* layer
-    // (not just the last) routes the shared control signal through its own
-    // n x n force_router.
-    this.forceRouter1 = new Float32Array(this.n1 * this.n1);
-    // forceRouter2: how much pressing/targeting layer1 node j drives layer2 node k's excitation
-    this.forceRouter2 = new Float32Array(this.n2 * this.n1);
-
-    this.targetWeights = new Float32Array(this.n1);
-    // routedForce1/routedForce2 are forceRouter1 @ targetWeights and
-    // forceRouter2 @ targetWeights, smoothed every sample with the same
-    // one-pole filter that used to be applied to the raw weights before
-    // routing. This is valid because the routing matrix and the smoothing
-    // recurrence are both linear, so they commute: smoothing the routed
-    // output converges to the same place, sample-for-sample, as routing the
-    // smoothed input would. That lets the O(n^2) matvec itself
-    // (recomputeRoutedForce) run only when targetWeights or the router
-    // matrices change -- i.e. at UI-event rate -- instead of 48000+ times/sec
-    // in process() while the target sits unchanged (the common case of
-    // holding a note rather than actively dragging).
-    this.routedForce1Target = new Float32Array(this.n1);
-    this.routedForce1 = new Float32Array(this.n1);
-    this.routedForce2Target = new Float32Array(this.n2);
-    this.routedForce2 = new Float32Array(this.n2);
-    this.targetDampWeights = new Float32Array(this.n1);
-    this.currentDampWeights = new Float32Array(this.n1);
-    // a second, independent damping-boost strip targeting layer 2 directly
-    this.targetDampWeights2 = new Float32Array(this.n2);
-    this.currentDampWeights2 = new Float32Array(this.n2);
-    // tension-mod ("deformation") strips, one per layer, sharing each
-    // layer's damping strip but as its own bottom zone
-    this.targetTensionModWeights = new Float32Array(this.n1);
-    this.currentTensionModWeights = new Float32Array(this.n1);
-    this.targetTensionModWeights2 = new Float32Array(this.n2);
-    this.currentTensionModWeights2 = new Float32Array(this.n2);
+    this.configure(8, 8);
     this.weightSmoothing = 1 - Math.exp(-1 / (sampleRate * WEIGHT_SMOOTHING_TAU));
 
     // latest inputGain AudioParam value, kept for 'strike' messages, which
@@ -368,43 +435,57 @@ class DHOProcessor extends AudioWorkletProcessor {
     // for the whole instrument, as in parallel.py
     this.bowPhase = 0;
 
+    // per-block scratch buffers, (re)allocated by ensureScratch
+    this.blockSize = 0;
+
     this.port.onmessage = (event) => this.handleMessage(event.data);
+  }
+
+  configure(n1, n2) {
+    this.n1 = n1;
+    this.n2 = n2;
+    this.layer1 = new Layer(n1);
+    this.layer2 = new Layer(n2);
+    // Routing matrices are flat, row-major Float32Arrays (row k = target
+    // node k's weights over source nodes j, i.e. router[k * nCols + j]).
+    // tensionRouter: influence of layer1 node j's output on layer2 node k's tension
+    this.tensionRouter = new Float32Array(n2 * n1);
+    // forceRouter1: layer 1's own self-routing -- how much raw control
+    // weight j (the same weight every layer routes from) drives layer-1
+    // node k's own excitation. Mirrors parallel.py, where *every* layer
+    // (not just the last) routes the shared control signal through its own
+    // n x n force_router.
+    this.forceRouter1 = new Float32Array(n1 * n1);
+    // forceRouter2: how much pressing/targeting layer1 node j drives layer2 node k's excitation
+    this.forceRouter2 = new Float32Array(n2 * n1);
+    this.targetWeights = new Float32Array(n1);
+    this.blockSize = 0;
+  }
+
+  ensureScratch(B) {
+    if (this.blockSize === B && this.z1.length === this.n1 * B && this.routed.length === this.n2 * B) return;
+    this.blockSize = B;
+    this.drive = new Float64Array(B);
+    this.kick = new Float64Array(B);
+    this.buf = new Float64Array(B);
+    this.mix = new Float64Array(B);
+    this.ticks = new Uint8Array(B);
+    this.saw = new Float64Array(B);
+    this.z1 = new Float64Array(this.n1 * B);
+    this.routed = new Float64Array(this.n2 * B);
   }
 
   handleMessage(msg) {
     if (msg.type === 'configure') {
-      this.n1 = msg.n1;
-      this.n2 = msg.n2;
-      this.layer1 = makeNodes(this.n1);
-      this.layer2 = makeNodes(this.n2);
-      this.tensionRouter = new Float32Array(this.n2 * this.n1);
-      this.forceRouter1 = new Float32Array(this.n1 * this.n1);
-      this.forceRouter2 = new Float32Array(this.n2 * this.n1);
-      this.targetWeights = new Float32Array(this.n1);
-      this.routedForce1Target = new Float32Array(this.n1);
-      this.routedForce1 = new Float32Array(this.n1);
-      this.routedForce2Target = new Float32Array(this.n2);
-      this.routedForce2 = new Float32Array(this.n2);
-      this.targetDampWeights = new Float32Array(this.n1);
-      this.currentDampWeights = new Float32Array(this.n1);
-      this.targetDampWeights2 = new Float32Array(this.n2);
-      this.currentDampWeights2 = new Float32Array(this.n2);
-      this.targetTensionModWeights = new Float32Array(this.n1);
-      this.currentTensionModWeights = new Float32Array(this.n1);
-      this.targetTensionModWeights2 = new Float32Array(this.n2);
-      this.currentTensionModWeights2 = new Float32Array(this.n2);
+      this.configure(msg.n1, msg.n2);
     } else if (msg.type === 'setParams') {
       const p = msg.params;
       if (p.engine) {
         // a different model's state means nothing to the new one -- start silent
         this.engine = { ...defaultEngine(), ...p.engine };
         this.outputFilter = makeOutputFilter(this.engine);
-        for (const node of [...this.layer1, ...this.layer2]) {
-          node.energy = 0;
-          node.zr = 0;
-          node.zi = 0;
-          node.pendingDrive = 0;
-        }
+        this.layer1.silence();
+        this.layer2.silence();
       }
       this.applyNodeParams(this.layer1, p.layer1);
       this.applyNodeParams(this.layer2, p.layer2);
@@ -418,16 +499,14 @@ class DHOProcessor extends AudioWorkletProcessor {
       }
       this.recomputeRoutedForce();
     } else if (msg.type === 'dampen') {
-      const target = msg.layer === 2 ? this.targetDampWeights2 : this.targetDampWeights;
-      const n = msg.layer === 2 ? this.n2 : this.n1;
-      for (let j = 0; j < n && j < msg.weights.length; j++) {
-        target[j] = msg.weights[j];
+      const layer = msg.layer === 2 ? this.layer2 : this.layer1;
+      for (let j = 0; j < layer.n && j < msg.weights.length; j++) {
+        layer.dampTarget[j] = msg.weights[j];
       }
     } else if (msg.type === 'tensionmod') {
-      const target = msg.layer === 2 ? this.targetTensionModWeights2 : this.targetTensionModWeights;
-      const n = msg.layer === 2 ? this.n2 : this.n1;
-      for (let j = 0; j < n && j < msg.weights.length; j++) {
-        target[j] = msg.weights[j];
+      const layer = msg.layer === 2 ? this.layer2 : this.layer1;
+      for (let j = 0; j < layer.n && j < msg.weights.length; j++) {
+        layer.tensionTarget[j] = msg.weights[j];
       }
     } else if (msg.type === 'strike' && this.engine.type !== 'legacy') {
       // trained engines: a strike is parallel.py's impulse excitation -- the
@@ -439,18 +518,13 @@ class DHOProcessor extends AudioWorkletProcessor {
       const eng = this.engine;
       const scale = this.inputGain * eng.forceScale;
       const layers = [[this.layer1, this.forceRouter1], [this.layer2, this.forceRouter2]];
-      for (const [nodes, router] of layers) {
-        for (let k = 0; k < nodes.length; k++) {
-          let routed = 0;
-          const base = k * this.n1;
-          for (let j = 0; j < this.n1 && j < msg.weights.length; j++) {
-            routed += router[base + j] * msg.weights[j];
-          }
-          const force = routed * scale * nodes[k].excitationGain;
+      for (const [layer, router] of layers) {
+        for (let k = 0; k < layer.n; k++) {
+          const force = this.routeWeights(router, k, msg.weights) * scale * layer.excitationGain[k];
           if (eng.type === 'resonator') {
-            nodes[k].pendingDrive += force * eng.excitationMix[0];
+            layer.pendingDrive[k] += force * eng.excitationMix[0];
           } else {
-            nodes[k].energy += force / nodes[k].mass;
+            layer.energy[k] += force / layer.mass[k];
           }
         }
       }
@@ -459,29 +533,21 @@ class DHOProcessor extends AudioWorkletProcessor {
       // (handleMessage runs on the audio thread between process() calls),
       // not stored as a continuous target the way 'excite' weights are.
       // Routed through forceRouter1 like every other layer-1 excitation
-      // pathway (see process()'s layer-1 loop), so a strike on node j can
-      // also land on whichever nodes forceRouter1 couples it to.
+      // pathway, so a strike on node j can also land on whichever nodes
+      // forceRouter1 couples it to.
+      const l1 = this.layer1;
       for (let k = 0; k < this.n1; k++) {
-        let routed = 0;
-        const base = k * this.n1;
-        for (let j = 0; j < this.n1 && j < msg.weights.length; j++) {
-          routed += this.forceRouter1[base + j] * msg.weights[j];
-        }
-        this.layer1[k].energy += routed * STRIKE_ENERGY_SCALE * this.inputGain;
+        l1.energy[k] += this.routeWeights(this.forceRouter1, k, msg.weights) * STRIKE_ENERGY_SCALE * this.inputGain;
       }
       // ...and layer 2 too, through forceRouter2, the same routing its
       // continuous drive uses. Layer 1 is only heard as FM on layer 2, so a
       // strike that skipped layer 2 was silent unless layer 2 was already
       // ringing from a held press. (The trained engines' strike above has
       // always landed on both layers.)
+      const l2 = this.layer2;
       for (let k = 0; k < this.n2; k++) {
-        let routed = 0;
-        const base = k * this.n1;
-        for (let j = 0; j < this.n1 && j < msg.weights.length; j++) {
-          routed += this.forceRouter2[base + j] * msg.weights[j];
-        }
-        const node = this.layer2[k];
-        node.energy += routed * node.excitationGain * STRIKE_ENERGY_SCALE * this.inputGain;
+        l2.energy[k] += this.routeWeights(this.forceRouter2, k, msg.weights) *
+          l2.excitationGain[k] * STRIKE_ENERGY_SCALE * this.inputGain;
       }
     } else if (msg.type === 'setExcitationMode') {
       this.excitationMode = msg.mode;
@@ -490,427 +556,494 @@ class DHOProcessor extends AudioWorkletProcessor {
     }
   }
 
-  applyNodeParams(nodes, params) {
+  // row k of an (? x n1) router dotted with a raw weight vector
+  routeWeights(router, k, weights) {
+    let routed = 0;
+    const base = k * this.n1;
+    for (let j = 0; j < this.n1 && j < weights.length; j++) routed += router[base + j] * weights[j];
+    return routed;
+  }
+
+  applyNodeParams(layer, params) {
     if (!params) return;
-    for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i];
+    let filtersChanged = false;
+    const changed = new Set();
+    for (let i = 0; i < layer.n; i++) {
       const src = params[i];
       if (!src) continue;
-      if (src.mass !== undefined) n.mass = src.mass;
-      if (src.tensionExp !== undefined) n.tensionExp = src.tensionExp;
-      if (src.tensionMod !== undefined) n.tensionMod = src.tensionMod;
-      if (src.dampLambda !== undefined) n.dampLambda = src.dampLambda;
-      if (src.dampMod !== undefined) n.dampMod = src.dampMod;
-      if (src.excitationGain !== undefined) n.excitationGain = src.excitationGain;
-      if (src.gain !== undefined) n.gain = src.gain;
+      if (src.mass !== undefined) layer.mass[i] = src.mass;
+      if (src.tensionExp !== undefined) layer.tensionExp[i] = src.tensionExp;
+      if (src.tensionMod !== undefined) layer.tensionMod[i] = src.tensionMod;
+      if (src.dampLambda !== undefined) layer.dampLambda[i] = src.dampLambda;
+      if (src.dampMod !== undefined) layer.dampMod[i] = src.dampMod;
+      if (src.excitationGain !== undefined) layer.excitationGain[i] = src.excitationGain;
+      if (src.gain !== undefined) layer.gain[i] = src.gain;
       if (src.filterTaps !== undefined) {
-        n.filterTaps = this.engine.type === 'legacy'
-          ? Float32Array.from(src.filterTaps)
+        // usually FILTER_TAPS long, but a trained instrument's taps are
+        // resampled to the playback rate
+        layer.rawTaps[i] = this.engine.type === 'legacy'
+          ? Float64Array.from(src.filterTaps)
           : resampleTaps(src.filterTaps, sampleRate / this.engine.trainSampleRate);
-        n.filterHistory = new Float32Array(n.filterTaps.length);
-        n.filterPos = 0;
+        changed.add(i);
+        filtersChanged = true;
       }
-      if (src.filterMix !== undefined) n.filterMix = src.filterMix;
+      if (src.filterMix !== undefined) {
+        layer.mixDry[i] = src.filterMix[0];
+        layer.mixWet[i] = src.filterMix[1];
+        filtersChanged = true;
+      }
     }
+    if (filtersChanged) layer.rebuildFilters(changed);
   }
 
   // Recomputes the O(n^2) routed-force targets from the current (raw) target
   // weights and router matrices. Called on 'excite'/'setParams' -- i.e. at
-  // UI-event rate -- not from process(), which just smooths routedForce1/
-  // routedForce2 toward these targets every sample (see their declaration
-  // in the constructor for why that's equivalent to routing the smoothed
-  // weights directly).
+  // UI-event rate -- not from process(), which just smooths each layer's
+  // routedForce toward these targets every sample. That's equivalent to
+  // routing the smoothed weights, since the routing matrix and the one-pole
+  // smoothing recurrence are both linear, so they commute.
   recomputeRoutedForce() {
     for (let k = 0; k < this.n1; k++) {
-      let sum = 0;
-      const base = k * this.n1;
-      for (let j = 0; j < this.n1; j++) sum += this.forceRouter1[base + j] * this.targetWeights[j];
-      this.routedForce1Target[k] = sum;
+      this.layer1.routedForceTarget[k] = this.routeWeights(this.forceRouter1, k, this.targetWeights);
     }
     for (let k = 0; k < this.n2; k++) {
-      let sum = 0;
-      const base = k * this.n1;
-      for (let j = 0; j < this.n1; j++) sum += this.forceRouter2[base + j] * this.targetWeights[j];
-      this.routedForce2Target[k] = sum;
+      this.layer2.routedForceTarget[k] = this.routeWeights(this.forceRouter2, k, this.targetWeights);
     }
   }
 
-  applyFilter(node, x) {
-    // usually FILTER_TAPS long, but a trained instrument's taps are
-    // resampled to the playback rate (see applyNodeParams)
-    const taps = node.filterTaps;
-    const m = taps.length;
-    node.filterHistory[node.filterPos] = x;
-    let filt = 0;
-    for (let i = 0; i < m; i++) {
-      const idx = (node.filterPos - i + m) % m;
-      filt += taps[i] * node.filterHistory[idx];
+  // Fills this.drive (and, in pulse mode, this.kick) for node j over the
+  // block, advancing its routed-force smoothing.  `driveScale` turns the
+  // smoothed routed force into the per-sample drive term (already divided
+  // by mass); `kickScale` into a pulse tick's direct energy bump.  Returns
+  // whether this.kick was filled.
+  fillDrive(layer, j, mode, driveScale, kickScale, noiseScale, bowScale, B) {
+    const drive = this.drive;
+    const ws = this.weightSmoothing;
+    const target = layer.routedForceTarget[j];
+    let rf = layer.routedForce[j];
+    let kicked = false;
+    if (mode === DRIVE_SUSTAINED) {
+      for (let i = 0; i < B; i++) {
+        rf += (target - rf) * ws;
+        drive[i] = rf * driveScale;
+      }
+    } else if (mode === DRIVE_NOISE) {
+      for (let i = 0; i < B; i++) {
+        rf += (target - rf) * ws;
+        drive[i] = rf * driveScale * (Math.random() * 2 - 1);
+      }
+    } else if (mode === DRIVE_RESONATOR) {
+      const saw = this.saw;
+      for (let i = 0; i < B; i++) {
+        rf += (target - rf) * ws;
+        const f = rf * driveScale;
+        drive[i] = f !== 0 ? f * (noiseScale * (Math.random() * 2 - 1) + bowScale * saw[i]) : 0;
+      }
+    } else {
+      drive.fill(0);
+      if (mode === DRIVE_PULSE) {
+        const kick = this.kick;
+        const ticks = this.ticks;
+        for (let i = 0; i < B; i++) {
+          rf += (target - rf) * ws;
+          kick[i] = ticks[i] ? rf * kickScale : 0;
+        }
+        kicked = true;
+      } else {
+        for (let i = 0; i < B; i++) rf += (target - rf) * ws;
+      }
     }
-    node.filterPos = (node.filterPos + 1) % m;
-    return filt;
+    layer.routedForce[j] = rf;
+    return kicked;
   }
 
-  stepNode(node, force, dt) {
+  // In-place FIR filter of x[off, off + B) through node j's folded kernel.
+  firBlock(layer, j, x, off, B) {
+    const L = layer.firLen[j];
+    const M = layer.M;
+    const taps = layer.taps;
+    const tb = j * M;
+    if (L <= 1) {
+      // dry-only (or silent) node: no history is needed, since any change
+      // of taps clears it anyway
+      const t0 = L === 1 ? taps[tb] : 0;
+      for (let i = 0; i < B; i++) x[off + i] *= t0;
+      return;
+    }
+    const h = layer.hist;
+    const hb = j * 2 * M;
+    let p = layer.pos[j];
+    for (let i = 0; i < B; i++) {
+      p = p === 0 ? M - 1 : p - 1;
+      const v = x[off + i];
+      h[hb + p] = v;
+      h[hb + p + M] = v;
+      const q = hb + p;
+      let s = 0;
+      for (let t = 0; t < L; t++) s += taps[tb + t] * h[q + t];
+      x[off + i] = s;
+    }
+    layer.pos[j] = p;
+  }
+
+  // Envelope-engine (legacy / 'envelope') oscillator for node j over the
+  // block, written to out[off, off + B).  `fm`, when given, is the routed
+  // tension (already scaled by modDepth) at fm[fmOff + i]; this.drive /
+  // this.kick must already be filled (see fillDrive).
+  envelopeBlock(layer, j, kicked, fm, fmOff, out, off, B, dt, maxOmega) {
+    const drive = this.drive;
+    const kick = this.kick;
+    const ws = this.weightSmoothing;
+    const sa = this.engine.timeScale / (2 * layer.mass[j]);
+    const sa2 = sa * sa;
+    const baseLambda = layer.dampLambda[j] + layer.dampMod[j];
+    const baseTension = layer.tensionExp[j] + layer.tensionMod[j];
+
+    // gesture strips: snap to target once settled, so coefficients are
+    // constant and can be hoisted out of the sample loop
+    const dTarget = layer.dampTarget[j];
+    let dw = layer.damp[j];
+    const dampSettled = Math.abs(dTarget - dw) < SETTLE_EPS;
+    if (dampSettled) dw = dTarget;
+    const tTarget = layer.tensionTarget[j];
+    let tw = layer.tension[j];
+    const tensionSettled = Math.abs(tTarget - tw) < SETTLE_EPS;
+    if (tensionSettled) tw = tTarget;
+
     // Zero-order-hold discretization of d(energy)/dt = -lambda*energy + force/mass,
     // so steady-state energy stays sample-rate independent (see
     // `parallel_sr_independent` in parallel.py). Using the training code's
     // per-control-frame recurrence directly at full audio rate would integrate
     // the driving force far too often and blow up.
-    // dampMod (a per-node base value, plus any live gesture-driven boost
-    // added by the caller) shifts the decay rate additively before use,
-    // matching `damp = torch.abs(damping + damp_mod)` in parallel.py.
-    const lambda = Math.abs(node.dampLambda + node.dampMod);
-    const alpha = Math.exp(-lambda * dt);
-    const beta = lambda > 1e-8 ? (1 - alpha) / lambda : dt;
-    node.energy = alpha * node.energy + beta * (force / node.mass);
-
-    const shapeAlpha = this.engine.timeScale / (2 * node.mass);
-    const omega = this.nodeOmega(node, shapeAlpha, dt);
-    const phi = Math.atan2(shapeAlpha, omega);
-
-    let cosPhi = Math.cos(phi);
-    if (Math.abs(cosPhi) < MIN_COS_PHI) {
-      cosPhi = cosPhi < 0 ? -MIN_COS_PHI : MIN_COS_PHI;
+    // dampMod (a per-node base value, plus any live gesture-driven boost)
+    // shifts the decay rate additively before use, matching
+    // `damp = torch.abs(damping + damp_mod)` in parallel.py.
+    let a = 0;
+    let b = 0;
+    if (dampSettled) {
+      const lambda = Math.abs(baseLambda + dw * DAMP_MOD_MAX);
+      a = Math.exp(-lambda * dt);
+      b = lambda > 1e-8 ? (1 - a) / lambda : dt;
     }
-    const a = 1 / cosPhi;
 
-    // Integrate phase (phase += omega*dt) rather than using omega * absolute
-    // elapsed time, as the training code does for whole fixed-length clips.
-    // The latter makes the cos() argument jump by roughly Δomega * t whenever
-    // omega changes -- harmless for a bounded offline clip, but produces an
-    // audible click on any tension change (tensionMod, routed FM, ...) in a
-    // continuously-running real-time instrument, worse the longer it's been
-    // running. Integrating the increment each sample keeps the waveform
-    // phase-continuous regardless of how omega varies over time.
-    node.phase += omega * dt;
-    return a * node.energy * Math.cos(node.phase - phi);
+    let e = layer.energy[j];
+    let ph = layer.phase[j];
+    if (!fm && dampSettled && tensionSettled) {
+      // fast path: constant omega, so the phase advance is a fixed rotation
+      // of the phasor (cos(phase), sin(phase))
+      const omega = nodeOmega(baseTension + tw * TENSION_MOD_MAX, sa2, maxOmega);
+      const r = sa / omega;
+      const g = phiClampScale(r);
+      const gr = g * r;
+      const c = Math.cos(omega * dt);
+      const s = Math.sin(omega * dt);
+      let pr = Math.cos(ph);
+      let pi = Math.sin(ph);
+      if (kicked) {
+        for (let i = 0; i < B; i++) {
+          e = a * (e + kick[i]) + b * drive[i];
+          const t = c * pr - s * pi;
+          pi = s * pr + c * pi;
+          pr = t;
+          out[off + i] = e * (g * pr + gr * pi);
+        }
+      } else {
+        for (let i = 0; i < B; i++) {
+          e = a * e + b * drive[i];
+          const t = c * pr - s * pi;
+          pi = s * pr + c * pi;
+          pr = t;
+          out[off + i] = e * (g * pr + gr * pi);
+        }
+      }
+      ph = Math.atan2(pi, pr);
+    } else {
+      for (let i = 0; i < B; i++) {
+        if (!dampSettled) {
+          dw += (dTarget - dw) * ws;
+          const lambda = Math.abs(baseLambda + dw * DAMP_MOD_MAX);
+          a = Math.exp(-lambda * dt);
+          b = lambda > 1e-8 ? (1 - a) / lambda : dt;
+        }
+        if (!tensionSettled) tw += (tTarget - tw) * ws;
+        e = a * (kicked ? e + kick[i] : e) + b * drive[i];
+        let x = baseTension + tw * TENSION_MOD_MAX;
+        if (fm) x += fm[fmOff + i];
+        const omega = nodeOmega(x, sa2, maxOmega);
+        // integrate phase (phase += omega * dt) rather than using omega *
+        // absolute elapsed time -- see the header comment
+        ph += omega * dt;
+        if (ph > Math.PI) ph -= TWO_PI;
+        const r = sa / omega;
+        out[off + i] = e * phiClampScale(r) * (Math.cos(ph) + r * Math.sin(ph));
+      }
+    }
+    layer.energy[j] = e;
+    layer.phase[j] = ph;
+    layer.damp[j] = dw;
+    layer.tension[j] = tw;
   }
 
-  // A node's angular frequency in rad/s: sqrt(|tension - shapeAlpha^2|),
-  // floored at MIN_OMEGA_HZ and capped below Nyquist -- parallel.py's
-  // compute_omega.  Trained engines cap at the *training* run's Nyquist,
-  // since the model never heard anything above it (and running a node
-  // above the playback Nyquist would alias).
-  nodeOmega(node, shapeAlpha, dt) {
-    const tensionEff = Math.pow(10, node.tensionExp + node.tensionMod);
-    let omega = Math.sqrt(Math.abs(tensionEff - shapeAlpha * shapeAlpha));
-    const nyquist = this.engine.type === 'legacy'
-      ? 0.5 / dt
-      : Math.min(0.5 / dt, 0.5 * this.engine.trainSampleRate);
-    const maxOmega = 2 * Math.PI * MAX_OMEGA_FRACTION * nyquist;
-    const minOmega = 2 * Math.PI * MIN_OMEGA_HZ;
-    if (omega < minOmega) omega = minOmega;
-    if (omega > maxOmega) omega = maxOmega;
-    return omega;
-  }
-
-  // 'resonator' engine: one sample of parallel.py's sample_rate_oscillator,
+  // 'resonator' engine oscillator for node j over the block: per sample,
+  // parallel.py's sample_rate_oscillator,
   //   z[n] = exp(-alpha + i * omega * dt) * z[n-1] + drive[n] / mass
   //   out  = Re(z) + (x / omega) * Im(z),   x = timeScale / (2 * mass)
   // alpha is the node's decay rate (dampLambda, 1/sec, plus any gesture
   // boost) per sample.  x and omega are both in real-time units here (the
   // share export scales tension by timeScale^2), so x / omega is the same
-  // ratio as in training.
-  stepResonator(node, drive, dt) {
-    const lambda = Math.abs(node.dampLambda + node.dampMod);
-    const decay = Math.exp(-lambda * dt);
-    const shapeAlpha = this.engine.timeScale / (2 * node.mass);
-    const omega = this.nodeOmega(node, shapeAlpha, dt);
-    const c = Math.cos(omega * dt) * decay;
-    const s = Math.sin(omega * dt) * decay;
-    const b = (drive + node.pendingDrive) / node.mass;
-    node.pendingDrive = 0;
-    const zr = c * node.zr - s * node.zi + b;
-    const zi = s * node.zr + c * node.zi;
-    node.zr = zr;
-    node.zi = zi;
-    return zr + (shapeAlpha / omega) * zi;
+  // ratio as in training.  Arguments as for envelopeBlock; this.drive is
+  // already divided by mass.
+  resonatorBlock(layer, j, fm, fmOff, out, off, B, dt, maxOmega) {
+    const drive = this.drive;
+    const ws = this.weightSmoothing;
+    const m = layer.mass[j];
+    const sa = this.engine.timeScale / (2 * m);
+    const sa2 = sa * sa;
+    const baseLambda = layer.dampLambda[j] + layer.dampMod[j];
+    const baseTension = layer.tensionExp[j] + layer.tensionMod[j];
+
+    const dTarget = layer.dampTarget[j];
+    let dw = layer.damp[j];
+    const dampSettled = Math.abs(dTarget - dw) < SETTLE_EPS;
+    if (dampSettled) dw = dTarget;
+    const tTarget = layer.tensionTarget[j];
+    let tw = layer.tension[j];
+    const tensionSettled = Math.abs(tTarget - tw) < SETTLE_EPS;
+    if (tensionSettled) tw = tTarget;
+
+    let decay = 0;
+    if (dampSettled) decay = Math.exp(-Math.abs(baseLambda + dw * DAMP_MOD_MAX) * dt);
+
+    // a strike landed since the last sample: it's the next sample's drive
+    drive[0] += layer.pendingDrive[j] / m;
+    layer.pendingDrive[j] = 0;
+
+    let zr = layer.zr[j];
+    let zi = layer.zi[j];
+    if (!fm && dampSettled && tensionSettled) {
+      const omega = nodeOmega(baseTension + tw * TENSION_MOD_MAX, sa2, maxOmega);
+      const r = sa / omega;
+      const c = Math.cos(omega * dt) * decay;
+      const s = Math.sin(omega * dt) * decay;
+      for (let i = 0; i < B; i++) {
+        const nzr = c * zr - s * zi + drive[i];
+        zi = s * zr + c * zi;
+        zr = nzr;
+        out[off + i] = zr + r * zi;
+      }
+    } else {
+      for (let i = 0; i < B; i++) {
+        if (!dampSettled) {
+          dw += (dTarget - dw) * ws;
+          decay = Math.exp(-Math.abs(baseLambda + dw * DAMP_MOD_MAX) * dt);
+        }
+        if (!tensionSettled) tw += (tTarget - tw) * ws;
+        let x = baseTension + tw * TENSION_MOD_MAX;
+        if (fm) x += fm[fmOff + i];
+        const omega = nodeOmega(x, sa2, maxOmega);
+        const c = Math.cos(omega * dt) * decay;
+        const s = Math.sin(omega * dt) * decay;
+        const nzr = c * zr - s * zi + drive[i];
+        zi = s * zr + c * zi;
+        zr = nzr;
+        out[off + i] = zr + (sa / omega) * zi;
+      }
+    }
+    layer.zr[j] = zr;
+    layer.zi[j] = zi;
+    layer.damp[j] = dw;
+    layer.tension[j] = tw;
   }
 
+  // Both engines families in one pass; for the trained engines ('envelope',
+  // 'resonator'; see defaultEngine) this is parallel.py's
+  // LayerController.forward, per sample.  Both layers are driven by the
+  // same control weights through their own force routers; layer 1's
+  // output, tanh(filtered * gain) * output_gain, is routed into layer 2's
+  // log10 tension as FM; layer 2's per-node tanh(filtered * gain) *
+  // output_gain is summed (not averaged) into the output.  The legacy
+  // engine routes layer 1's filtered output unsaturated, and averages
+  // layer 2 (by sqrt(n2)) into a final tanh.
   process(inputs, outputs, parameters) {
-    if (this.engine.type !== 'legacy') return this.processTrained(outputs, parameters);
-
     const output = outputs[0];
-    const channel = output[0];
-    const masterGain = parameters.masterGain[0];
-    const modDepth = parameters.modDepth[0];
-    const inputGain = parameters.inputGain[0];
-    this.inputGain = inputGain;
-    const dt = 1 / sampleRate;
+    const channel = output && output[0];
+    if (!channel) return true;
+    const B = channel.length;
+    this.ensureScratch(B);
 
-    for (let i = 0; i < channel.length; i++) {
-      // 'pulse' mode ticks on its own clock, independent of any incoming
-      // messages -- each tick is a periodic energy bump (see below) rather
-      // than a continuous force, amplitude-scaled by whichever nodes are
-      // currently held.
-      let pulseTick = false;
-      if (this.excitationMode === 'pulse') {
-        this.pulsePhase += this.pulseRate * dt;
-        if (this.pulsePhase >= 1) {
-          this.pulsePhase -= 1;
-          pulseTick = true;
-        }
-      }
-
-      const z1 = new Array(this.n1);
-      for (let j = 0; j < this.n1; j++) {
-        this.routedForce1[j] +=
-          (this.routedForce1Target[j] - this.routedForce1[j]) * this.weightSmoothing;
-        this.currentDampWeights[j] +=
-          (this.targetDampWeights[j] - this.currentDampWeights[j]) * this.weightSmoothing;
-        this.currentTensionModWeights[j] +=
-          (this.targetTensionModWeights[j] - this.currentTensionModWeights[j]) * this.weightSmoothing;
-
-        const node = this.layer1[j];
-
-        // Layer 1 self-routes the same raw control weights every layer
-        // routes from -- a control-plane press on node j can excite other
-        // layer-1 nodes too, not just itself, mirroring forceRouter2 below
-        // (and parallel.py's per-layer force_router, applied to every
-        // layer, not just the last). The O(n^2) matvec itself runs in
-        // recomputeRoutedForce(); routedForce1[j] above is just a cheap O(n)
-        // smoothed read of that result.
-        const routedForce = this.routedForce1[j] * inputGain;
-
-        // 'impulse' and 'pulse' modes drive energy directly (a one-shot bump
-        // from a 'strike' message, or a periodic tick below) rather than
-        // through a continuous force -- so `force` stays 0 for them here.
-        let force = 0;
-        if (this.excitationMode === 'sustained') {
-          force = routedForce * node.excitationGain;
-        } else if (this.excitationMode === 'noise') {
-          force = routedForce * node.excitationGain * (Math.random() * 2 - 1);
-        } else if (this.excitationMode === 'pulse' && pulseTick) {
-          node.energy += routedForce * node.excitationGain * PULSE_ENERGY_SCALE;
-        }
-
-        // "increase damping" targeting adds a temporary boost on top of the
-        // node's own (randomized) base dampMod, restored right after -- same
-        // save/restore pattern used for layer 2's tensionMod below. Tension
-        // mod ("deformation") works the same way: pressing always raises
-        // tension/pitch, releasing lets it settle back to the base value.
-        const savedDampMod = node.dampMod;
-        node.dampMod = savedDampMod + this.currentDampWeights[j] * DAMP_MOD_MAX;
-        const savedTensionMod = node.tensionMod;
-        node.tensionMod = savedTensionMod + this.currentTensionModWeights[j] * TENSION_MOD_MAX;
-        const raw1 = this.stepNode(node, force, dt);
-        node.tensionMod = savedTensionMod;
-        node.dampMod = savedDampMod;
-
-        // layer 1's own FIR filter shapes the signal that goes on to modulate
-        // layer 2's tension -- consistent with execute_parallel_layer, where
-        // every layer's filter is applied before its output feeds the next
-        // layer, not just the final/audible one. Layer 1 still skips the
-        // gain/tanh stage, since only layer 2 is meant to saturate/be audible.
-        const filt1 = this.applyFilter(node, raw1);
-        z1[j] = node.filterMix[0] * raw1 + node.filterMix[1] * filt1;
-      }
-
-      let sample = 0;
-      for (let k = 0; k < this.n2; k++) {
-        const node = this.layer2[k];
-        this.currentDampWeights2[k] +=
-          (this.targetDampWeights2[k] - this.currentDampWeights2[k]) * this.weightSmoothing;
-        this.currentTensionModWeights2[k] +=
-          (this.targetTensionModWeights2[k] - this.currentTensionModWeights2[k]) * this.weightSmoothing;
-
-        this.routedForce2[k] +=
-          (this.routedForce2Target[k] - this.routedForce2[k]) * this.weightSmoothing;
-
-        // which layer-1 node(s) are being targeted also determines how much
-        // *force* (not just tension) each layer-2 node receives, via its own
-        // routing row -- so different input nodes excite different parts of
-        // layer 2, not just the same chord with a subtle tension tint. Routed
-        // the same way as layer 1's routedForce above: the O(n^2) matvec
-        // lives in recomputeRoutedForce(), this is just the smoothed read.
-        const force = this.routedForce2[k] * node.excitationGain * inputGain;
-
-        // tensionRouter routes z1 -- the actual audio-rate oscillator output
-        // from layer 1, not a smoothable control value -- so this matvec
-        // genuinely has to run every sample; there's no equivalent shortcut.
-        let routed = 0;
-        const tensionBase = k * this.n1;
-        for (let j = 0; j < this.n1; j++) routed += this.tensionRouter[tensionBase + j] * z1[j];
-        routed *= modDepth;
-
-        // layer 2's own tension-mod ("deformation") strip adds directly to
-        // the same tensionMod field that the routed FM contribution above
-        // already lands in -- both are just additive shifts on the same sum.
-        const savedMod = node.tensionMod;
-        node.tensionMod = savedMod + routed + this.currentTensionModWeights2[k] * TENSION_MOD_MAX;
-        // layer 2's own damping strip works the same way as layer 1's --
-        // a temporary boost on top of the node's base dampMod, restored
-        // right after this stepNode call.
-        const savedDampMod2 = node.dampMod;
-        node.dampMod = savedDampMod2 + this.currentDampWeights2[k] * DAMP_MOD_MAX;
-        const z2 = this.stepNode(node, force, dt);
-        node.dampMod = savedDampMod2;
-        node.tensionMod = savedMod;
-
-        // per-node FIR filter + dry/filtered blend, applied before the
-        // nonlinearity (mirrors filters -> filters_mix -> tanh(gain) in
-        // execute_parallel_layer).
-        const filt = this.applyFilter(node, z2);
-        const blended = node.filterMix[0] * z2 + node.filterMix[1] * filt;
-
-        // only layer 2 (z2) is ever mixed into the audible output -- layer 1
-        // (z1) exists purely to drive tension/force routing above and must
-        // never be added into `sample` directly. Each node's own gain and
-        // tanh saturation are applied here, per node, before summing --
-        // mirroring `torch.tanh(x * instrument.gains[..., None])` in
-        // parallel.py -- rather than a single nonlinearity on the mix.
-        sample += Math.tanh(blended * node.gain);
-      }
-
-      // average rather than sum so overall loudness doesn't scale with node
-      // count, then a final soft clip as a safety margin (not a modeled
-      // nonlinearity -- the per-node tanh above is the faithful one).
-      const mixed = this.n2 > 0 ? sample / Math.sqrt(this.n2) : 0;
-      channel[i] = Math.tanh(mixed * masterGain);
-    }
-
-    // mirror to any additional output channels (e.g. stereo)
-    for (let c = 1; c < output.length; c++) {
-      output[c].set(channel);
-    }
-    return true;
-  }
-
-  // The trained engines ('envelope', 'resonator'; see defaultEngine):
-  // parallel.py's LayerController.forward, per sample.  Both layers are
-  // driven by the same control weights through their own force routers;
-  // layer 1's output, tanh(filtered * gain) * output_gain, is routed into
-  // layer 2's log10 tension as FM; layer 2's per-node tanh(filtered * gain)
-  // * output_gain is summed (not averaged) into the output.
-  processTrained(outputs, parameters) {
-    const output = outputs[0];
-    const channel = output[0];
     const masterGain = parameters.masterGain[0];
     const modDepth = parameters.modDepth[0];
     const inputGain = parameters.inputGain[0];
     this.inputGain = inputGain;
     const dt = 1 / sampleRate;
     const eng = this.engine;
+    const legacy = eng.type === 'legacy';
     const resonator = eng.type === 'resonator';
-    const forceScale = inputGain * eng.forceScale;
+    const n1 = this.n1;
+    const n2 = this.n2;
+    const l1 = this.layer1;
+    const l2 = this.layer2;
 
-    // parallel.py scales noise and bow so one control frame of either
-    // carries a strike's energy (1 / sqrt(control_rate), plus sqrt(3) to
-    // make each unit variance).  Running faster than the training rate, a
-    // resonator's per-sample decay is proportionally smaller, so it
-    // accumulates more of a sustained drive: noise power by rateScale^-1,
-    // a periodic (bow) drive's amplitude by rateScale^-1.  Undo both.
-    const rateScale = eng.trainSampleRate / sampleRate;
-    const sustainScale = 1 / Math.sqrt(eng.controlRate);
-    const noiseScale = Math.sqrt(3) * sustainScale * Math.sqrt(rateScale) * eng.excitationMix[1];
-    const bowScale = Math.sqrt(3) * sustainScale * rateScale * eng.excitationMix[2];
-    // the bow's rate, capped as sample_rate_dho.sawtooth_excitation does
-    // (to [1e-5, 0.5] cycles per *training* sample)
-    const bowHz = Math.min(Math.max(eng.bowHz, 1e-5 * eng.trainSampleRate), 0.5 * eng.trainSampleRate);
-    const bowInc = Math.min(bowHz * dt, 0.5);
-    // the envelope engine's continuous force: parallel.py adds force / mass
-    // to the envelope once per control frame, i.e. trainSampleRate /
-    // controlRate times a second (see stepNode's units)
-    const envelopeForceScale = eng.trainSampleRate / eng.controlRate;
+    const nyquist = legacy ? 0.5 / dt : Math.min(0.5 / dt, 0.5 * eng.trainSampleRate);
+    const maxOmega = TWO_PI * MAX_OMEGA_FRACTION * nyquist;
 
-    const z1 = this.z1 && this.z1.length === this.n1 ? this.z1 : (this.z1 = new Float64Array(this.n1));
+    // --- per-block drive settings ---------------------------------------
+    // forceScale: routed control weight -> force (before excitationGain);
+    // driveMul: force -> the oscillator's drive term (before / mass).
+    let forceScale;
+    let driveMul = 1;
+    let noiseScale = 0;
+    let bowScale = 0;
+    let mode1;
+    let mode2;
+    if (legacy) {
+      forceScale = inputGain;
+      mode1 = driveModeFor(this.excitationMode);
+      // legacy layer 2 is always continuously driven, whatever the mode
+      mode2 = DRIVE_SUSTAINED;
+    } else {
+      forceScale = inputGain * eng.forceScale;
+      if (resonator) {
+        mode1 = mode2 = DRIVE_RESONATOR;
+        // parallel.py scales noise and bow so one control frame of either
+        // carries a strike's energy (1 / sqrt(control_rate), plus sqrt(3) to
+        // make each unit variance).  Running faster than the training rate, a
+        // resonator's per-sample decay is proportionally smaller, so it
+        // accumulates more of a sustained drive: noise power by rateScale^-1,
+        // a periodic (bow) drive's amplitude by rateScale^-1.  Undo both.
+        const rateScale = eng.trainSampleRate / sampleRate;
+        const sustainScale = 1 / Math.sqrt(eng.controlRate);
+        noiseScale = Math.sqrt(3) * sustainScale * Math.sqrt(rateScale) * eng.excitationMix[1];
+        bowScale = Math.sqrt(3) * sustainScale * rateScale * eng.excitationMix[2];
+      } else {
+        mode1 = mode2 = driveModeFor(this.excitationMode);
+        // the envelope engine's continuous force: parallel.py adds force / mass
+        // to the envelope once per control frame, i.e. trainSampleRate /
+        // controlRate times a second (see envelopeBlock's units)
+        driveMul = eng.trainSampleRate / eng.controlRate;
+      }
+    }
 
-    for (let i = 0; i < channel.length; i++) {
-      let pulseTick = false;
-      if (!resonator && this.excitationMode === 'pulse') {
+    // --- instrument-wide per-sample streams -------------------------------
+    // 'pulse' mode ticks on its own clock, independent of any incoming
+    // messages -- each tick is a periodic energy bump rather than a
+    // continuous force, amplitude-scaled by whichever nodes are currently
+    // held.
+    if (!resonator && this.excitationMode === 'pulse') {
+      const ticks = this.ticks;
+      for (let i = 0; i < B; i++) {
         this.pulsePhase += this.pulseRate * dt;
         if (this.pulsePhase >= 1) {
           this.pulsePhase -= 1;
-          pulseTick = true;
+          ticks[i] = 1;
+        } else {
+          ticks[i] = 0;
         }
       }
-
-      let saw = 0;
-      if (resonator && bowScale !== 0) {
+    }
+    if (resonator && bowScale !== 0) {
+      // the bow's rate, capped as sample_rate_dho.sawtooth_excitation does
+      // (to [1e-5, 0.5] cycles per *training* sample)
+      const bowHz = Math.min(Math.max(eng.bowHz, 1e-5 * eng.trainSampleRate), 0.5 * eng.trainSampleRate);
+      const bowInc = Math.min(bowHz * dt, 0.5);
+      const saw = this.saw;
+      for (let i = 0; i < B; i++) {
         this.bowPhase += bowInc;
         this.bowPhase -= Math.floor(this.bowPhase);
-        saw = 2 * this.bowPhase - 1 - polyBlep(this.bowPhase, bowInc);
+        saw[i] = 2 * this.bowPhase - 1 - polyBlep(this.bowPhase, bowInc);
       }
-
-      // the drive for one node, from its routed (smoothed) control weight
-      const step = (node, routed) => {
-        const force = routed * forceScale * node.excitationGain;
-        if (resonator) {
-          let drive = 0;
-          if (force !== 0) {
-            drive = force * (noiseScale * (Math.random() * 2 - 1) + bowScale * saw);
-          }
-          return this.stepResonator(node, drive, dt);
-        }
-        let f = 0;
-        if (this.excitationMode === 'sustained') {
-          f = force * envelopeForceScale;
-        } else if (this.excitationMode === 'noise') {
-          f = force * envelopeForceScale * (Math.random() * 2 - 1);
-        } else if (this.excitationMode === 'pulse' && pulseTick) {
-          node.energy += force / node.mass;
-        }
-        return this.stepNode(node, f, dt);
-      };
-
-      for (let j = 0; j < this.n1; j++) {
-        this.routedForce1[j] +=
-          (this.routedForce1Target[j] - this.routedForce1[j]) * this.weightSmoothing;
-        this.currentDampWeights[j] +=
-          (this.targetDampWeights[j] - this.currentDampWeights[j]) * this.weightSmoothing;
-        this.currentTensionModWeights[j] +=
-          (this.targetTensionModWeights[j] - this.currentTensionModWeights[j]) * this.weightSmoothing;
-        const node = this.layer1[j];
-
-        const savedDampMod = node.dampMod;
-        node.dampMod = savedDampMod + this.currentDampWeights[j] * DAMP_MOD_MAX;
-        const savedTensionMod = node.tensionMod;
-        node.tensionMod = savedTensionMod + this.currentTensionModWeights[j] * TENSION_MOD_MAX;
-        const raw1 = step(node, this.routedForce1[j]);
-        node.tensionMod = savedTensionMod;
-        node.dampMod = savedDampMod;
-
-        const filt1 = this.applyFilter(node, raw1);
-        const blended1 = node.filterMix[0] * raw1 + node.filterMix[1] * filt1;
-        z1[j] = Math.tanh(blended1 * node.gain) * eng.outputGain1;
-      }
-
-      let sample = 0;
-      for (let k = 0; k < this.n2; k++) {
-        const node = this.layer2[k];
-        this.currentDampWeights2[k] +=
-          (this.targetDampWeights2[k] - this.currentDampWeights2[k]) * this.weightSmoothing;
-        this.currentTensionModWeights2[k] +=
-          (this.targetTensionModWeights2[k] - this.currentTensionModWeights2[k]) * this.weightSmoothing;
-        this.routedForce2[k] +=
-          (this.routedForce2Target[k] - this.routedForce2[k]) * this.weightSmoothing;
-
-        let routed = 0;
-        const tensionBase = k * this.n1;
-        for (let j = 0; j < this.n1; j++) routed += this.tensionRouter[tensionBase + j] * z1[j];
-        routed *= modDepth;
-
-        const savedMod = node.tensionMod;
-        node.tensionMod = savedMod + routed + this.currentTensionModWeights2[k] * TENSION_MOD_MAX;
-        const savedDampMod2 = node.dampMod;
-        node.dampMod = savedDampMod2 + this.currentDampWeights2[k] * DAMP_MOD_MAX;
-        const raw2 = step(node, this.routedForce2[k]);
-        node.dampMod = savedDampMod2;
-        node.tensionMod = savedMod;
-
-        const filt = this.applyFilter(node, raw2);
-        const blended = node.filterMix[0] * raw2 + node.filterMix[1] * filt;
-        sample += Math.tanh(blended * node.gain);
-      }
-
-      const y = applyOutputFilter(this.outputFilter, sample * eng.outputGain2 * masterGain);
-      channel[i] = softLimit(y);
     }
 
+    // --- layer 1, node by node --------------------------------------------
+    const z1 = this.z1;
+    const outputGain1 = eng.outputGain1;
+    for (let j = 0; j < n1; j++) {
+      const m = l1.mass[j];
+      const fs = forceScale * l1.excitationGain[j];
+      const kicked = this.fillDrive(
+        l1, j, mode1, (fs * driveMul) / m, legacy ? fs * PULSE_ENERGY_SCALE : fs / m, noiseScale, bowScale, B);
+      const off = j * B;
+      if (resonator) this.resonatorBlock(l1, j, null, 0, z1, off, B, dt, maxOmega);
+      else this.envelopeBlock(l1, j, kicked, null, 0, z1, off, B, dt, maxOmega);
+      // layer 1's own FIR filter shapes the signal that goes on to modulate
+      // layer 2's tension -- consistent with execute_parallel_layer, where
+      // every layer's filter is applied before its output feeds the next
+      // layer, not just the final/audible one.
+      this.firBlock(l1, j, z1, off, B);
+      if (!legacy) {
+        const g = l1.gain[j];
+        for (let i = 0; i < B; i++) z1[off + i] = Math.tanh(z1[off + i] * g) * outputGain1;
+      }
+    }
+
+    // --- tension routing: routed = modDepth * tensionRouter @ z1 -----------
+    // z1 is the actual audio-rate oscillator output from layer 1, so this
+    // genuinely has to run on every sample; done here as one matrix product
+    // over the block, skipping zero router entries.
+    const routed = this.routed;
+    routed.fill(0);
+    const tr = this.tensionRouter;
+    for (let k = 0; k < n2; k++) {
+      const rb = k * B;
+      for (let j = 0; j < n1; j++) {
+        const t = tr[k * n1 + j] * modDepth;
+        if (t === 0) continue;
+        const zb = j * B;
+        for (let i = 0; i < B; i++) routed[rb + i] += t * z1[zb + i];
+      }
+    }
+
+    // --- layer 2, node by node, summed into the mix ----------------------
+    const mix = this.mix;
+    mix.fill(0);
+    const buf = this.buf;
+    for (let k = 0; k < n2; k++) {
+      const m = l2.mass[k];
+      const fs = forceScale * l2.excitationGain[k];
+      const kicked = this.fillDrive(
+        l2, k, mode2, (fs * driveMul) / m, legacy ? fs * PULSE_ENERGY_SCALE : fs / m, noiseScale, bowScale, B);
+      // FM from routed row k, routed[k * B + i]
+      if (resonator) this.resonatorBlock(l2, k, routed, k * B, buf, 0, B, dt, maxOmega);
+      else this.envelopeBlock(l2, k, kicked, routed, k * B, buf, 0, B, dt, maxOmega);
+      // per-node FIR filter + dry/filtered blend, applied before the
+      // nonlinearity (mirrors filters -> filters_mix -> tanh(gain) in
+      // execute_parallel_layer).  Only layer 2 is ever mixed into the
+      // audible output -- layer 1 exists purely to drive tension routing.
+      this.firBlock(l2, k, buf, 0, B);
+      const g = l2.gain[k];
+      for (let i = 0; i < B; i++) mix[i] += Math.tanh(buf[i] * g);
+    }
+
+    // --- output ------------------------------------------------------------
+    if (legacy) {
+      // average rather than sum so overall loudness doesn't scale with node
+      // count, then a final soft clip as a safety margin (not a modeled
+      // nonlinearity -- the per-node tanh above is the faithful one).
+      const scale = n2 > 0 ? masterGain / Math.sqrt(n2) : 0;
+      for (let i = 0; i < B; i++) channel[i] = Math.tanh(mix[i] * scale);
+    } else {
+      const scale = eng.outputGain2 * masterGain;
+      const stages = this.outputFilter;
+      for (let i = 0; i < B; i++) {
+        let x = mix[i] * scale;
+        if (stages) {
+          for (let s = 0; s < stages.length; s++) {
+            const st = stages[s];
+            // transposed direct form II
+            const y = st.b0 * x + st.s1;
+            st.s1 = st.b1 * x - st.a1 * y + st.s2;
+            st.s2 = st.b2 * x - st.a2 * y;
+            x = y;
+          }
+        }
+        channel[i] = softLimit(x);
+      }
+    }
+
+    // mirror to any additional output channels (e.g. stereo)
     for (let c = 1; c < output.length; c++) {
       output[c].set(channel);
     }
-
     return true;
   }
 }

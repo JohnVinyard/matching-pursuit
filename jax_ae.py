@@ -39,7 +39,9 @@ At each of a fixed number of steps:
        network) evaluated at every sample, over a learned positional
        encoding shared by all events, with weights generated from the
        event vector by a hypernetwork, under a gamma envelope, then a
-       room.  The result is normalized to unit
+       room.  Or (`--generator nerf`, see `NerfGenerator`) the same, but
+       over a learned per-sample positional-encoding table (initialized as
+       noise), with leaky-ReLU layers.  The result is normalized to unit
        (L2) norm, so the event vector describes only the event's character,
        then scaled by the magnitude, circularly FFT-shifted by `fine * hop`
        samples (fine position; the buffer has a hop of zero padding, so
@@ -1434,8 +1436,94 @@ class MultiResolutionFullGenerator(eqx.Module):
 
 # see SirenGenerator.__init__: at init, the hypernetwork's deltas vary
 # across (uniform random) event vectors with std ~0.042; this brings that
-# to ~1 / sqrt(3), the std of the base weights' U(-1, 1) * bound (measured)
+# to ~1 / sqrt(3), the std of the base weights' U(-1, 1) * bound (measured).
+# It depends only on the hypernetwork's shape (event_dim in, hyper_width,
+# depth 2), not on the network it generates, so NerfGenerator shares it
 HYPER_DELTA_INIT_SCALE = 13.6
+
+
+# ---------------------------------------------------------------------------
+# coordinate networks with hypernetwork-generated weights (SirenGenerator,
+# NerfGenerator): a per-sample network whose weights are a shared base plus
+# a per-event delta, under a gamma envelope, then a room
+
+def init_uniform_layers(keys, shapes: Tuple[Tuple[int, int], ...], bounds: Tuple[float, ...]) -> list:
+    """[(W, b)] per layer, each ~ U(-bound, bound); shapes are (out_dim, fan_in)"""
+    layers = []
+    for (out_dim, fan_in), bound, k in zip(shapes, bounds, keys):
+        kw, kb = jax.random.split(k)
+        layers.append((
+            jax.random.uniform(kw, (out_dim, fan_in), minval=-bound, maxval=bound),
+            jax.random.uniform(kb, (out_dim,), minval=-bound, maxval=bound)))
+    return layers
+
+
+def delta_hypernetwork(
+        event_dim: int,
+        shapes: Tuple[Tuple[int, int], ...],
+        n_rooms: int,
+        width: int,
+        key) -> eqx.nn.MLP:
+    """
+    An MLP of the event vector to every layer's delta (W and b), flattened,
+    then the envelope's 2 params, the room's logits and the dry/wet mix's
+    2 (see `generated_layers`, `envelope_and_room`).  Its last layer is
+    scaled so the deltas vary across events about as much as the base
+    weights do (see HYPER_DELTA_INIT_SCALE).
+    """
+    n_weights = sum(o * i + o for o, i in shapes)
+    hyper = eqx.nn.MLP(event_dim, n_weights + 2 + n_rooms + 2, width_size=width, depth=2, key=key)
+    last = hyper.layers[-1]
+    return eqx.tree_at(lambda m: m.layers[-1].weight, hyper, last.weight * HYPER_DELTA_INIT_SCALE)
+
+
+def generated_layers(
+        hyper: eqx.nn.MLP,
+        base: list,
+        shapes: Tuple[Tuple[int, int], ...],
+        bounds: Tuple[float, ...],
+        gain: float,
+        event: jnp.ndarray):
+    """
+    The event's network, [(W, b)] per layer: the base plus the
+    hypernetwork's delta, scaled per layer by `gain * bound`.  The delta is
+    the hypernetwork's output for the event minus its output for the zero
+    vector: most of its output at init is the same for every event (its
+    hidden layers' relus have a positive mean), which would just be a
+    second base, so the zero event's network is exactly the base.
+    returns: the layers, and the hypernetwork's remaining outputs (the
+    envelope's and room's controls)
+    """
+    out = hyper(event)
+    n_weights = sum(o * i + o for o, i in shapes)
+    deltas = out[:n_weights] - hyper(jnp.zeros_like(event))[:n_weights]
+    layers, offset = [], 0
+    for (w, b), (out_dim, fan_in), bound in zip(base, shapes, bounds):
+        scale = gain * bound
+        dw = deltas[offset:offset + out_dim * fan_in].reshape(out_dim, fan_in)
+        offset += out_dim * fan_in
+        db = deltas[offset:offset + out_dim]
+        offset += out_dim
+        layers.append((w + scale * dw, b + scale * db))
+    return layers, out[n_weights:]
+
+
+def envelope_and_room(
+        signal: jnp.ndarray,
+        controls: jnp.ndarray,
+        rooms: jnp.ndarray,
+        shape_range: Tuple[float, float],
+        duration_range: Tuple[float, float],
+        use_envelope: bool = True) -> jnp.ndarray:
+    """
+    signal: (n_samples,); controls: the envelope's 2 params, then the room's
+    (see `apply_room`).  Without `use_envelope` (--no-gamma-envelope), the
+    signal goes to the room as is: the envelope's params are still among
+    the controls, just unused, so nothing else changes
+    """
+    if use_envelope:
+        signal = signal * gamma_envelope(controls[:2], signal.shape[0], shape_range, duration_range)
+    return apply_room(signal, controls[2:], rooms)
 
 
 def siren_bound(fan_in: int, w0: float) -> float:
@@ -1487,17 +1575,16 @@ class SirenGenerator(eqx.Module):
        per layer by `hyper_gain * b`.  Base plus delta, rather than the
        hypernetwork generating the weights outright, so that every event's
        network starts out as a well-conditioned SIREN while differing from
-       the others by a comparable amount.  The delta is the hypernetwork's
-       output for the event minus its output for the zero vector: most of
-       its output at init is the same for every event (its hidden layers'
-       relus have a positive mean), which would just be a second base, so
-       the zero event's network is exactly the base.
+       the others by a comparable amount.  The delta is measured from the
+       zero vector's, so the zero event's network is exactly the base (see
+       `generated_layers`).
     3. The hypernetwork (an MLP of the event vector) outputs every layer's
        delta (W and b), flattened, plus the event's controls: a gamma
        envelope (as in `MultiResolutionGenerator`), and a room and dry/wet
        mix (`apply_room`).
-    4. The network's output times the envelope, then the room.  `render`
-       normalizes the result to unit norm, as for every generator.
+    4. The network's output times the envelope (unless
+       --no-gamma-envelope), then the room.  `render` normalizes the result
+       to unit norm, as for every generator.
 
     The network runs over all n_samples samples for every event, so its
     activations (n_samples x width per layer) are recomputed in the
@@ -1519,6 +1606,7 @@ class SirenGenerator(eqx.Module):
     shapes: Tuple[Tuple[int, int], ...] = eqx.field(static=True)
     shape_range: Tuple[float, float] = eqx.field(static=True)
     duration_range: Tuple[float, float] = eqx.field(static=True)
+    use_envelope: bool = eqx.field(static=True)
 
     def __init__(
             self,
@@ -1536,7 +1624,8 @@ class SirenGenerator(eqx.Module):
             min_hz: float = 20.,
             pe_freq_scale: float = 0.1,
             shape_range: Tuple[float, float] = (1., 4.),
-            duration_range: Optional[Tuple[float, float]] = None):
+            duration_range: Optional[Tuple[float, float]] = None,
+            use_envelope: bool = True):
         """
         rooms: (n_rooms, n_samples)
         n_layers: sine layers (the output layer is one more)
@@ -1547,6 +1636,8 @@ class SirenGenerator(eqx.Module):
             scale
         duration_range: the envelope's mean duration, in samples; by
             default 256 to n_samples
+        use_envelope: False skips the gamma envelope (see
+            `envelope_and_room`)
         """
         self.n_samples = n_samples
         self.n_rooms = rooms.shape[0]
@@ -1556,6 +1647,7 @@ class SirenGenerator(eqx.Module):
         self.pe_freq_scale = pe_freq_scale
         self.shape_range = shape_range
         self.duration_range = duration_range or (256., float(n_samples))
+        self.use_envelope = use_envelope
 
         in_dim = 2 * n_pe + 1
         dims = [in_dim] + [width] * n_layers + [1]
@@ -1563,29 +1655,14 @@ class SirenGenerator(eqx.Module):
         self.bounds = tuple(siren_bound(fan_in, w0) for _, fan_in in self.shapes)
 
         k_hyper, *k_base = jax.random.split(key, len(self.shapes) + 1)
-        base = []
-        for (out_dim, fan_in), bound, k in zip(self.shapes, self.bounds, k_base):
-            kw, kb = jax.random.split(k)
-            base.append((
-                jax.random.uniform(kw, (out_dim, fan_in), minval=-bound, maxval=bound),
-                jax.random.uniform(kb, (out_dim,), minval=-bound, maxval=bound)))
-        self.base = base
+        self.base = init_uniform_layers(k_base, self.shapes, self.bounds)
 
         # learned in units of pe_freq_scale, around log-spaced initial values
         lo, hi = np.log(min_hz / samplerate), np.log(0.45)
         self.pe_log_freqs = jnp.linspace(lo, hi, n_pe) / pe_freq_scale
         self.pe_phases = jnp.zeros(n_pe)
 
-        n_weights = sum(o * i + o for o, i in self.shapes)
-        # the deltas, then the envelope's 2 params, then the room's logits
-        # and the dry/wet mix's 2
-        hyper = eqx.nn.MLP(event_dim, n_weights + 2 + self.n_rooms + 2,
-                           width_size=hyper_width, depth=2, key=k_hyper)
-        # scaled so the deltas vary across events about as much as the base
-        # weights do (see HYPER_DELTA_INIT_SCALE)
-        last = hyper.layers[-1]
-        hyper = eqx.tree_at(lambda m: m.layers[-1].weight, hyper, last.weight * HYPER_DELTA_INIT_SCALE)
-        self.hyper = hyper
+        self.hyper = delta_hypernetwork(event_dim, self.shapes, self.n_rooms, hyper_width, k_hyper)
 
     @property
     def size(self) -> int:
@@ -1606,17 +1683,9 @@ class SirenGenerator(eqx.Module):
         """the shared positional encoding, computed once for every event"""
         return self.positional_encoding()
 
-    def weights(self, deltas: jnp.ndarray):
-        """the flattened deltas -> [(W, b)] per layer: the base plus each delta, scaled"""
-        layers, offset = [], 0
-        for (w, b), (out_dim, fan_in), bound in zip(self.base, self.shapes, self.bounds):
-            scale = self.hyper_gain * bound
-            dw = deltas[offset:offset + out_dim * fan_in].reshape(out_dim, fan_in)
-            offset += out_dim * fan_in
-            db = deltas[offset:offset + out_dim]
-            offset += out_dim
-            layers.append((w + scale * dw, b + scale * db))
-        return layers
+    def layers(self, event: jnp.ndarray):
+        """the event's network, and its envelope/room controls (see `generated_layers`)"""
+        return generated_layers(self.hyper, self.base, self.shapes, self.bounds, self.hyper_gain, event)
 
     def network(self, layers, pe: jnp.ndarray) -> jnp.ndarray:
         """(n_samples, 2 * n_pe + 1) -> (n_samples,), recomputed in the backward pass"""
@@ -1624,12 +1693,143 @@ class SirenGenerator(eqx.Module):
 
     def __call__(self, event: jnp.ndarray, key=None, context=None) -> jnp.ndarray:
         pe = self.positional_encoding() if context is None else context
-        out = self.hyper(event)
-        n_weights = out.shape[0] - 4 - self.n_rooms
-        layers = self.weights(out[:n_weights] - self.hyper(jnp.zeros_like(event))[:n_weights])
-        signal = self.network(layers, pe)
-        envelope = gamma_envelope(out[n_weights:n_weights + 2], self.n_samples, self.shape_range, self.duration_range)
-        return apply_room(signal * envelope, out[n_weights + 2:], self.rooms)
+        layers, controls = self.layers(event)
+        return envelope_and_room(
+            self.network(layers, pe), controls, self.rooms, self.shape_range, self.duration_range,
+            self.use_envelope)
+
+
+def leaky_relu_bound(fan_in: int, negative_slope: float) -> float:
+    """He (Kaiming) uniform init for a leaky ReLU: U(-b, b), b = sqrt(6 / ((1 + a ** 2) * fan_in))"""
+    return float(np.sqrt(6. / ((1. + negative_slope ** 2) * fan_in)))
+
+
+def leaky_relu_network(layers, pe: jnp.ndarray, negative_slope: float) -> jnp.ndarray:
+    """
+    NerfGenerator's network: leaky-ReLU layers, then a linear output layer.
+    layers: [(W, b)]; pe: (n_samples, in_dim); returns (n_samples,)
+    """
+    x = pe
+    for w, b in layers[:-1]:
+        x = jax.nn.leaky_relu(x @ w.T + b, negative_slope)
+    w, b = layers[-1]
+    return (x @ w.T + b)[:, 0]
+
+
+class NerfGenerator(eqx.Module):
+    """
+    `--generator nerf`: like `SirenGenerator` (a per-sample network whose
+    weights are a shared base plus a per-event, hypernetwork-generated
+    delta, under a gamma envelope, then a room), but with
+
+    1. A positional encoding that's a free, learned table: one `pe_dim`-
+       vector per sample of the event (row i is i samples after the
+       event's onset), shared by every event, initialized as uniform noise,
+       U(-sqrt(3), sqrt(3)) (unit variance, which the network's init
+       assumes).  That's n_samples * pe_dim parameters (8.4M at the
+       defaults), and nothing ties neighboring samples together except
+       what training puts there: at init, every sample's input is
+       independent noise, so (whatever the event's weights) the network's
+       output is white noise, shaped only by the envelope and the room.
+       Each row is only trained by events long enough to reach it (and,
+       placed near a segment's end, events are cropped), so later rows
+       see fewer gradients.
+    2. Leaky ReLU layers, leaky_relu(W x + b) with slope `negative_slope`,
+       then a linear output layer.  The base is He-initialized for the
+       leaky ReLU (U(-b, b), b = sqrt(6 / ((1 + a ** 2) * fan_in))), which
+       keeps every layer's activations ~unit scale at any depth; the
+       output layer's bound is sqrt(3 / fan_in), the same for a linear
+       layer.  As in `SirenGenerator`, each event's delta is scaled per
+       layer by `hyper_gain * b`.
+
+    As there, the network's activations are recomputed in the backward
+    pass (`jax.checkpoint`).
+    """
+    pe: jnp.ndarray
+    base: list  # [(W, b)] per layer, leaky-ReLU layers then the output layer
+    hyper: eqx.nn.MLP
+
+    n_samples: int = eqx.field(static=True)
+    n_rooms: int = eqx.field(static=True)
+    rooms: jnp.ndarray
+    negative_slope: float = eqx.field(static=True)
+    hyper_gain: float = eqx.field(static=True)
+    bounds: Tuple[float, ...] = eqx.field(static=True)
+    shapes: Tuple[Tuple[int, int], ...] = eqx.field(static=True)
+    shape_range: Tuple[float, float] = eqx.field(static=True)
+    duration_range: Tuple[float, float] = eqx.field(static=True)
+    use_envelope: bool = eqx.field(static=True)
+
+    def __init__(
+            self,
+            event_dim: int,
+            n_samples: int,
+            rooms: np.ndarray,
+            key,
+            n_layers: int = 3,
+            width: int = 32,
+            pe_dim: int = 64,
+            negative_slope: float = 0.2,
+            hyper_width: int = 256,
+            hyper_gain: float = 1.,
+            shape_range: Tuple[float, float] = (1., 4.),
+            duration_range: Optional[Tuple[float, float]] = None,
+            use_envelope: bool = True):
+        """
+        rooms: (n_rooms, n_samples)
+        n_layers: leaky-ReLU layers (the output layer is one more)
+        width: the leaky-ReLU layers' width
+        pe_dim: the learned positional encoding's size, per sample
+        negative_slope: the leaky ReLU's slope below zero
+        hyper_gain: each event's weight delta, relative to the base's init
+            scale
+        duration_range: the envelope's mean duration, in samples; by
+            default 256 to n_samples
+        use_envelope: False skips the gamma envelope (see
+            `envelope_and_room`)
+        """
+        self.n_samples = n_samples
+        self.n_rooms = rooms.shape[0]
+        self.rooms = jnp.asarray(rooms)
+        self.negative_slope = negative_slope
+        self.hyper_gain = hyper_gain
+        self.shape_range = shape_range
+        self.duration_range = duration_range or (256., float(n_samples))
+        self.use_envelope = use_envelope
+
+        dims = [pe_dim] + [width] * n_layers + [1]
+        self.shapes = tuple((dims[l + 1], dims[l]) for l in range(len(dims) - 1))
+        self.bounds = tuple(
+            [leaky_relu_bound(fan_in, negative_slope) for _, fan_in in self.shapes[:-1]]
+            + [float(np.sqrt(3. / self.shapes[-1][1]))])
+
+        k_pe, k_hyper, *k_base = jax.random.split(key, len(self.shapes) + 2)
+        self.pe = jax.random.uniform(k_pe, (n_samples, pe_dim), minval=-np.sqrt(3.), maxval=np.sqrt(3.))
+        self.base = init_uniform_layers(k_base, self.shapes, self.bounds)
+        self.hyper = delta_hypernetwork(event_dim, self.shapes, self.n_rooms, hyper_width, k_hyper)
+
+    @property
+    def size(self) -> int:
+        return self.n_samples
+
+    def prepare(self):
+        """the shared positional encoding (the table itself)"""
+        return self.pe
+
+    def layers(self, event: jnp.ndarray):
+        """the event's network, and its envelope/room controls (see `generated_layers`)"""
+        return generated_layers(self.hyper, self.base, self.shapes, self.bounds, self.hyper_gain, event)
+
+    def network(self, layers, pe: jnp.ndarray) -> jnp.ndarray:
+        """(n_samples, pe_dim) -> (n_samples,), recomputed in the backward pass"""
+        return jax.checkpoint(leaky_relu_network, static_argnums=(2,))(layers, pe, self.negative_slope)
+
+    def __call__(self, event: jnp.ndarray, key=None, context=None) -> jnp.ndarray:
+        pe = self.pe if context is None else context
+        layers, controls = self.layers(event)
+        return envelope_and_room(
+            self.network(layers, pe), controls, self.rooms, self.shape_range, self.duration_range,
+            self.use_envelope)
 
 
 class Encoder(eqx.Module):
@@ -2285,7 +2485,7 @@ def build_parser(training: bool = True) -> argparse.ArgumentParser:
                              "learned per-node frequency); 'control_rate': the original leaky-integrated energy "
                              "envelope times a carrier, impulses only (see ParallelGenerator)")
     parser.add_argument('--event-dim', type=int, default=16)
-    parser.add_argument('--generator', choices=['resonance', 'atoms', 'parallel', 'multires', 'multires-full', 'siren'],
+    parser.add_argument('--generator', choices=['resonance', 'atoms', 'parallel', 'multires', 'multires-full', 'siren', 'nerf'],
                         default='resonance',
                         help="'resonance': enveloped noise -> damped harmonic oscillator resonance -> "
                              "dry/filtered mix -> room -> dry/wet mix; events are --n-samples long. "
@@ -2303,7 +2503,9 @@ def build_parser(training: bool = True) -> argparse.ArgumentParser:
                              "room; --n-samples // 2 long. "
                              "'siren': a SIREN evaluated per sample over a learned positional encoding shared "
                              "by all events, its weights generated from the event vector by a hypernetwork, "
-                             "under a gamma envelope, then a room; --n-samples long")
+                             "under a gamma envelope, then a room; --n-samples long. "
+                             "'nerf': the same, but its positional encoding is a learned per-sample table "
+                             "(initialized as uniform noise) and its layers are leaky ReLUs")
     parser.add_argument('--n-levels', type=int, default=6,
                         help="'multires' only: resolutions (octave bands) the router chooses between; "
                              "the smallest band is (--n-samples // 2) / 2 ** (n_levels - 1) samples")
@@ -2319,6 +2521,21 @@ def build_parser(training: bool = True) -> argparse.ArgumentParser:
     parser.add_argument('--siren-hyper-gain', type=float, default=1.,
                         help="'siren' only: each event's generated weight delta, relative to the shared base "
                              "network's SIREN init scale")
+    parser.add_argument('--gamma-envelope', action=argparse.BooleanOptionalAction, default=True,
+                        help="'siren' and 'nerf' only: multiply each event's network output by its gamma "
+                             "envelope (--no-gamma-envelope: don't; the room and unit norm still apply, and "
+                             "the network alone shapes the event over time)")
+    parser.add_argument('--nerf-layers', type=int, default=3,
+                        help="'nerf' only: leaky-ReLU layers in each event's generated network")
+    parser.add_argument('--nerf-width', type=int, default=32, help="'nerf' only: the leaky-ReLU layers' width")
+    parser.add_argument('--nerf-pe-dim', type=int, default=64,
+                        help="'nerf' only: the learned per-sample positional encoding's size (shared by every "
+                             "event; --n-samples * this many parameters)")
+    parser.add_argument('--nerf-negative-slope', type=float, default=0.2,
+                        help="'nerf' only: the leaky ReLU's slope below zero")
+    parser.add_argument('--nerf-hyper-gain', type=float, default=1.,
+                        help="'nerf' only: each event's generated weight delta, relative to the shared base "
+                             "network's init scale")
     parser.add_argument('--n-atoms', type=int, default=2048, help="'atoms' only: dictionary size")
     parser.add_argument('--atom-size', type=int, default=4096, help="'atoms' only: the event's length")
     parser.add_argument('--n-active-atoms', type=int, default=16,
@@ -2445,7 +2662,7 @@ def validate_args(args):
 
 def build_model(args, model_key, generator_key) -> EventAutoencoder:
 
-    if args.generator in ('resonance', 'parallel', 'multires', 'multires-full', 'siren'):
+    if args.generator in ('resonance', 'parallel', 'multires', 'multires-full', 'siren', 'nerf'):
         from config.dotenv import Config
         # multires events are half the segment long, and so are its rooms
         room_size = args.n_samples // 2 if args.generator.startswith('multires') else args.n_samples
@@ -2484,7 +2701,20 @@ def build_model(args, model_key, generator_key) -> EventAutoencoder:
             width=args.siren_width,
             n_pe=args.siren_pe_freqs,
             w0=args.siren_w0,
-            hyper_gain=args.siren_hyper_gain)
+            hyper_gain=args.siren_hyper_gain,
+            use_envelope=args.gamma_envelope)
+    elif args.generator == 'nerf':
+        generator = NerfGenerator(
+            event_dim=args.event_dim,
+            n_samples=args.n_samples,
+            rooms=rooms,
+            key=generator_key,
+            n_layers=args.nerf_layers,
+            width=args.nerf_width,
+            pe_dim=args.nerf_pe_dim,
+            negative_slope=args.nerf_negative_slope,
+            hyper_gain=args.nerf_hyper_gain,
+            use_envelope=args.gamma_envelope)
     elif args.generator == 'resonance':
         generator = ResonanceGenerator(
             event_dim=args.event_dim,

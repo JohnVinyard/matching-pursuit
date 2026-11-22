@@ -816,10 +816,37 @@ let loadedInputGainDb = 0;
   }
 }
 
+// A trained instrument never produced anything above its training run's
+// Nyquist, so running the AudioContext at the training rate (and letting
+// the browser resample to the device) loses nothing -- and it's by far the
+// cheapest way to make big instruments playable: fewer samples per second,
+// and the processor's FIR taps stay at their trained length (32) instead of
+// being stretched to the playback rate (~70 at 48 kHz), with no output
+// low-pass needed.  Everything else -- randomized instruments, v2 links --
+// runs at the device's default rate.  The rate is fixed for the context's
+// lifetime, and the context is created once, so a randomize after loading
+// a trained instrument keeps the training rate (and its Nyquist).
+function preferredSampleRate() {
+  const engine = loadedShare && loadedShare.params.engine;
+  return engine && engine.type !== 'legacy' ? engine.trainSampleRate : undefined;
+}
+
+function createAudioContext() {
+  const sampleRate = preferredSampleRate();
+  if (sampleRate) {
+    try {
+      return new AudioContext({ sampleRate });
+    } catch (err) {
+      console.warn(`AudioContext at ${sampleRate} Hz not supported, using the default rate`, err);
+    }
+  }
+  return new AudioContext();
+}
+
 async function ensureAudio() {
   if (audioCtx) return;
 
-  audioCtx = new AudioContext();
+  audioCtx = createAudioContext();
   await audioCtx.audioWorklet.addModule('dho-processor.js');
 
   workletNode = new AudioWorkletNode(audioCtx, 'dho-processor', {

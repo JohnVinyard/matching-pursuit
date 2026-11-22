@@ -49,7 +49,7 @@ BASE_RESONANCE = 0.02
 FORWARD_FORCE = False
 CHANNELS = 128
 
-LEARNING_RATE = 1e-4
+LEARNING_RATE = 1e-3
 
 TENSION_EXPONENT_RANGE = (4.0, 9.0)
 
@@ -141,14 +141,14 @@ TRANSFORMER_LEVEL_MODE = 'relative'
 # ENCODER_ARCH is 'unet', since that path has no attn/latents_attn at all.
 USE_ATTENTION_NORM = True
 
-N_NODES = 32
+N_NODES = 64
 
 # analysis arch
 DO_NORM = False
 
 
 # sparse
-SPARSIFY = False
+SPARSIFY = True
 SOFT_SPARSE = False
 SPARSITY_LOSS_COEFF = 1
 N_TO_KEEP = 128
@@ -2062,13 +2062,13 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     
     # base_loss = spiking.compute_multiband_loss(a, b, hard=True)
 
-    # a = flattened_multiband_spectrogram(
-    #     a, {'xs': (64, 16)}, smallest_band_size=512)
-    # b = flattened_multiband_spectrogram(
-    #     b, {'xs': (64, 16)}, smallest_band_size=512)
+    a = flattened_multiband_spectrogram(
+        a, {'xs': (64, 16)}, smallest_band_size=512)
+    b = flattened_multiband_spectrogram(
+        b, {'xs': (64, 16)}, smallest_band_size=512)
 
-    a = stft(a, 2048, 256, pad=False)
-    b = stft(b, 2048, 256, pad=False)
+    # a = stft(a, 2048, 256, pad=False)
+    # b = stft(b, 2048, 256, pad=False)
 
     base_loss = torch.abs(a - b).sum()
     return base_loss
@@ -2762,6 +2762,7 @@ def overfit_autoencoder(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: 
         model_eval=model_eval,
         collection_name='parallel',
         learning_rate=LEARNING_RATE,
+        web_components_version=WEB_COMPONENTS_VERSION,
         port=9998
     )
 
