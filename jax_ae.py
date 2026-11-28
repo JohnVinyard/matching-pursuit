@@ -2639,6 +2639,9 @@ def build_parser(training: bool = True) -> argparse.ArgumentParser:
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--collection', type=str, default='jax_ae.sqlite',
                         help="the conjure collection's SQLite file (logged audio and spectrograms)")
+    parser.add_argument('--collection-size-limit-mb', type=float, default=2048,
+                        help="cap on the total size of the collection's logged values, in MB; the oldest "
+                             "are evicted first.  <= 0 means no limit")
     parser.add_argument('--port', type=int, default=9997)
     parser.add_argument('--save-path', type=str, default=None,
                         help='if given, the model is saved here (eqx.tree_serialise_leaves) every '
@@ -2762,7 +2765,8 @@ def main():
     # shared, via fork, with serve_conjure's gunicorn workers, so a worker
     # reading the feed while training writes could segfault.  SqliteCollection
     # opens a connection per process (WAL mode), so that's safe
-    collection = SqliteCollection(path=args.collection)
+    size_limit_mb = args.collection_size_limit_mb if args.collection_size_limit_mb > 0 else None
+    collection = SqliteCollection(path=args.collection, size_limit_mb=size_limit_mb)
 
     def audio_loggers(names):
         return loggers(

@@ -801,6 +801,79 @@ try {
   console.error('Failed to parse shared instrument link:', err);
 }
 
+// `uri=<url>`: the instrument is instead fetched from `url` -- the same
+// binary layout `p` carries base64-encoded (encodeShareState), e.g. as
+// parallel.py uploads it to S3 -- so a big instrument needn't fit in a
+// link at all.  `p` wins if both are present, since it needs no network.
+// The page stays disabled behind a loading overlay until the fetch settles
+// (see wireControls), and ensureAudio waits on it too.
+const shareUri = loadedShare ? null : shareParam('uri');
+// a uri-loaded instrument file is ~100KB even at 64x64; anything far bigger
+// isn't one
+const MAX_SHARE_FILE_BYTES = 8 * 1024 * 1024;
+let shareLoadError = null;
+
+async function loadShareFromUri(uri) {
+  try {
+    const url = new URL(uri, location.href);
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status} fetching ${url}`);
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > MAX_SHARE_FILE_BYTES) {
+      throw new Error(`${buffer.byteLength} bytes is too large for an instrument file`);
+    }
+    loadedShare = decodeShareState(new Uint8Array(buffer));
+  } catch (err) {
+    console.error('Failed to load shared instrument from', uri, err);
+    shareLoadError = err;
+  }
+}
+
+const shareReady = shareUri ? loadShareFromUri(shareUri) : Promise.resolve();
+
+// The loading overlay for a `uri=` instrument: shows it and makes the rest
+// of the page inert (no clicks, focus or touches) until the returned
+// function is called -- with no error, it just goes away; with one, it
+// says so, and the page is released when the visitor chooses to continue
+// with a random instrument instead.  main.js runs at the end of <body>, so
+// the overlay is up before the page is ever interactive.
+function showShareLoading(uri) {
+  const overlay = document.getElementById('share-loading');
+  const others = [...document.body.children].filter((el) => el !== overlay && el.tagName !== 'SCRIPT');
+  for (const el of others) el.setAttribute('inert', '');
+  document.body.setAttribute('aria-busy', 'true');
+  let source = uri;
+  try {
+    const url = new URL(uri, location.href);
+    source = url.host + url.pathname;
+  } catch (err) {
+    // shown as given; loadShareFromUri reports the bad URL
+  }
+  document.getElementById('share-loading-source').textContent = source;
+  overlay.hidden = false;
+
+  const release = () => {
+    overlay.hidden = true;
+    for (const el of others) el.removeAttribute('inert');
+  };
+  return (error) => {
+    document.body.removeAttribute('aria-busy');
+    if (!error) {
+      release();
+      return;
+    }
+    overlay.classList.add('failed');
+    document.getElementById('share-loading-title').textContent = "Couldn't load this instrument";
+    document.getElementById('share-loading-detail').textContent = error.message || String(error);
+    const continueBtn = document.getElementById('share-loading-continue');
+    continueBtn.hidden = false;
+    continueBtn.addEventListener('click', release, { once: true });
+    continueBtn.focus();
+  };
+}
+
+const finishShareLoading = shareUri ? showShareLoading(shareUri) : null;
+
 // Opening a different share link in the same tab only changes the
 // fragment, which doesn't reload the page -- so reload, to load the new
 // instrument rather than silently keep playing the old one.
@@ -843,17 +916,46 @@ function createAudioContext() {
   return new AudioContext();
 }
 
+// The worklet's WASM DSP kernel (built from kernel/ by kernel/build.sh).
+// AudioWorkletGlobalScope can't fetch, so its bytes are fetched here and
+// handed over in processorOptions; null (any failure) leaves the processor
+// on its JS kernel, which does the same work, only slower.
+async function fetchKernelWasm() {
+  try {
+    const response = await fetch('dho-kernel.wasm');
+    return response.ok ? await response.arrayBuffer() : null;
+  } catch (err) {
+    console.warn('dho-kernel.wasm unavailable, using the JS kernel', err);
+    return null;
+  }
+}
+
+// which kernel the worklet reported running: 'wasm', 'js', or null (not yet)
+let dspKernel = null;
+
 async function ensureAudio() {
+  // a `uri=` instrument decides the context's sample rate and what plays
+  await shareReady;
   if (audioCtx) return;
 
   audioCtx = createAudioContext();
-  await audioCtx.audioWorklet.addModule('dho-processor.js');
+  const [wasmBytes] = await Promise.all([
+    fetchKernelWasm(),
+    audioCtx.audioWorklet.addModule('dho-processor.js'),
+  ]);
 
   workletNode = new AudioWorkletNode(audioCtx, 'dho-processor', {
     numberOfInputs: 0,
     numberOfOutputs: 1,
     outputChannelCount: [2],
+    processorOptions: { wasmBytes },
   });
+  workletNode.port.onmessage = (event) => {
+    if (event.data && event.data.type === 'kernel') {
+      dspKernel = event.data.kernel;
+      console.info(`dho-processor: ${dspKernel} DSP kernel @ ${audioCtx.sampleRate} Hz`);
+    }
+  };
 
   analyser = audioCtx.createAnalyser();
   analyser.fftSize = 2048;
@@ -1175,6 +1277,7 @@ function buildPlanes() {
     startAudio,
     strikeAt,
     currentEngineType,
+    currentKernel: () => dspKernel,
     getWorkletNode: () => workletNode,
     getAudioContext: () => audioCtx,
   };
@@ -1531,7 +1634,7 @@ function wireMicInput() {
   });
 }
 
-function wireControls() {
+async function wireControls() {
   wireTabs();
   wireARMode();
   wireMicInput();
@@ -1558,10 +1661,15 @@ function wireControls() {
   const pulseRateLabel = document.getElementById('pulseRateLabel');
   const shareBtn = document.getElementById('shareBtn');
 
+  // a `uri=` instrument is still being fetched: the page is disabled
+  // behind the loading overlay (see showShareLoading) until it settles, and
+  // until everything below is wired to it
+  await shareReady;
+
   // Restore UI state (not audio params yet -- those need workletNode, which
   // doesn't exist until ensureAudio() runs on the first Start-audio click;
   // see the `loadedShare` branch there) from a shared link, if one was parsed
-  // at script load.
+  // at script load or fetched from its `uri`.
   if (loadedShare) {
     // the UI only ever generates/shares square instruments (n1 === n2 -- see
     // nodeCountSelect below), but decodeShareState still reads them as two
@@ -1704,6 +1812,8 @@ function wireControls() {
   });
 
   buildPlanes();
+
+  if (finishShareLoading) finishShareLoading(shareLoadError);
 }
 
 window.addEventListener('DOMContentLoaded', wireControls);

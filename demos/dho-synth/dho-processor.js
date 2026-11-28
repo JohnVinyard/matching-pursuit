@@ -57,6 +57,14 @@
 // sample loop is transcendental-free (a 2x2 phasor rotation). While a
 // gesture's smoothing is still moving, the exact per-sample path runs
 // instead. All per-node state lives in flat typed arrays (see Layer).
+//
+// Steps 1-3 (the "kernel") exist twice: in WebAssembly (kernel/src/lib.rs,
+// built to dho-kernel.wasm by kernel/build.sh -- several times faster, with
+// SIMD FIR filters and routing), and in JS here (renderJs and the methods
+// it calls), used when the WASM module isn't available.  Both run on the
+// same arrays: with WASM, they're views into its linear memory (see
+// Arena), so message handling below works the same either way.  The two
+// must be kept in step.
 
 const FILTER_TAPS = 32;
 
@@ -256,48 +264,117 @@ function softLimit(x) {
   return x < 0 ? -y : y;
 }
 
+// Largest block the kernels render at once; process() splits a longer
+// render quantum into chunks of at most this many samples.  Must match
+// BMAX in kernel/src/lib.rs.
+const BMAX = 128;
+
+// Longest FIR kernel a node can have (taps beyond it are dropped).  32 taps
+// at the training rate resample to ~70 at 48 kHz and ~280 at 192 kHz.
+const MAX_TAPS = 512;
+
+// Where per-node arrays live.  Either plain typed arrays (the JS kernel
+// only), or views into the WASM kernel's linear memory, carved from a
+// region this processor reserves there with memory.grow -- the Rust side
+// allocates nothing, so nothing else ever uses that region.  Growing
+// memory detaches every existing view, so all arrays are (re)allocated
+// together, in configure(), after any growth.
+const HEAP_ALLOC = { alloc: (Type, len) => new Type(len), reset() {} };
+
+class Arena {
+  constructor(memory) {
+    this.memory = memory;
+    this.base = 0;
+    this.cap = 0;
+    this.top = 0;
+  }
+
+  // Makes room for `bytes` and starts allocating from the top again.
+  reset(bytes) {
+    if (bytes > this.cap) {
+      // a fresh region; any previous one is abandoned (reconfigures are rare)
+      const pages = Math.ceil(bytes / 65536);
+      this.base = this.memory.grow(pages) * 65536;
+      this.cap = pages * 65536;
+    }
+    this.top = this.base;
+  }
+
+  alloc(Type, len) {
+    this.top = (this.top + 15) & ~15;
+    const offset = this.top;
+    this.top += len * Type.BYTES_PER_ELEMENT;
+    if (this.top > this.base + this.cap) throw new Error('dho-processor: WASM arena overflow');
+    return new Type(this.memory.buffer, offset, len);
+  }
+}
+
+// Counts what a sequence of allocations needs, for Arena.reset.
+class SizingAlloc {
+  constructor() {
+    this.bytes = 0;
+  }
+
+  alloc(Type, len) {
+    this.bytes = ((this.bytes + 15) & ~15) + len * Type.BYTES_PER_ELEMENT;
+    return new Type(len);
+  }
+}
+
+// The order LayerDesc's fields appear in, in kernel/src/lib.rs: the Layer
+// property each one is the byte offset of, or a number field.
+const LAYER_DESC_FIELDS = [
+  'n', 'M', 'hs', 'ts', 'mass', 'tensionExp', 'tensionMod', 'dampLambda', 'dampMod',
+  'excitationGain', 'gain', 'energy', 'phase', 'zr', 'zi', 'pendingDrive',
+  'routedForceTarget', 'routedForce', 'dampTarget', 'damp', 'tensionTarget', 'tension',
+  'taps', 'hist', 'firLen',
+];
+const LAYER_DESC_NUMBERS = new Set(['n', 'M', 'hs', 'ts']);
+
 // One layer's nodes, as flat per-node arrays (structure-of-arrays) rather
 // than one object per node.
 class Layer {
-  constructor(n) {
+  constructor(n, allocator) {
+    const f64 = (fill = 0) => allocator.alloc(Float64Array, n).fill(fill);
     this.n = n;
     // parameters
-    this.mass = new Float64Array(n).fill(1);
-    this.tensionExp = new Float64Array(n).fill(5);
-    this.tensionMod = new Float64Array(n);
-    this.dampLambda = new Float64Array(n).fill(2);
-    this.dampMod = new Float64Array(n);
-    this.excitationGain = new Float64Array(n).fill(1);
+    this.mass = f64(1);
+    this.tensionExp = f64(5);
+    this.tensionMod = f64();
+    this.dampLambda = f64(2);
+    this.dampMod = f64();
+    this.excitationGain = f64(1);
     // per-node gain feeding a tanh saturation, matching `instrument.gains` /
     // `torch.tanh(x * instrument.gains[..., None])` in parallel.py -- applied
     // to each node's own output *before* summing, not as one final limiter.
-    this.gain = new Float64Array(n).fill(1);
+    this.gain = f64(1);
 
     // oscillator state: the envelope engines' energy and running phase
     // (kept in (-pi, pi]), the 'resonator' engine's complex phasor z, and
     // any strike force waiting to be added on its next sample
-    this.energy = new Float64Array(n);
-    this.phase = new Float64Array(n);
-    this.zr = new Float64Array(n);
-    this.zi = new Float64Array(n);
-    this.pendingDrive = new Float64Array(n);
+    this.energy = f64();
+    this.phase = f64();
+    this.zr = f64();
+    this.zi = f64();
+    this.pendingDrive = f64();
 
     // control smoothing: the routed force (see recomputeRoutedForce), and
     // the damping / tension-mod gesture strips, each target + current value
-    this.routedForceTarget = new Float64Array(n);
-    this.routedForce = new Float64Array(n);
-    this.dampTarget = new Float64Array(n);
-    this.damp = new Float64Array(n);
-    this.tensionTarget = new Float64Array(n);
-    this.tension = new Float64Array(n);
+    this.routedForceTarget = f64();
+    this.routedForce = f64();
+    this.dampTarget = f64();
+    this.damp = f64();
+    this.tensionTarget = f64();
+    this.tension = f64();
 
     // FIR filters.  Each node's raw taps and dry/filtered mix are kept as
     // given, and folded into one effective kernel (mix[1] * taps, plus
-    // mix[0] on tap 0) stored row-major in `taps`, n x M, zero-padded to
-    // the longest node's length.  `firLen` is each row's length up to its
-    // last nonzero tap (1 for a dry-only node).  The history is a doubled
-    // ring buffer -- each sample written at pos and pos + M -- so the
-    // convolution reads M contiguous values with no wraparound.
+    // mix[0] on tap 0), stored row-major in `taps` with row stride `ts`.
+    // `firLen` is each row's length up to its last nonzero tap (1 for a
+    // dry-only node), and M the longest -- the history length.  Each node's
+    // history row (stride `hs`) holds its last M inputs, oldest first,
+    // followed by room for one block, so the convolution of a block reads
+    // contiguous memory: y[i] = sum_t taps[t] * row[M + i - t].
     // identity filter (all-zero except tap 0) and dry-only mix by default,
     // so an un-randomized node passes its signal through unchanged.
     this.rawTaps = [];
@@ -308,6 +385,11 @@ class Layer {
     }
     this.mixDry = new Float64Array(n).fill(1);
     this.mixWet = new Float64Array(n);
+    this.ts = MAX_TAPS;
+    this.hs = MAX_TAPS + BMAX;
+    this.taps = allocator.alloc(Float32Array, n * this.ts);
+    this.hist = allocator.alloc(Float32Array, n * this.hs);
+    this.firLen = allocator.alloc(Int32Array, n);
     this.M = 0;
     this.rebuildFilters(null);
   }
@@ -319,28 +401,35 @@ class Layer {
     const n = this.n;
     let M = 1;
     for (let i = 0; i < n; i++) M = Math.max(M, this.rawTaps[i].length);
+    if (M > MAX_TAPS) {
+      console.warn(`dho-processor: FIR kernels truncated from ${M} to ${MAX_TAPS} taps`);
+      M = MAX_TAPS;
+    }
     if (M !== this.M || !changed) {
       this.M = M;
-      this.hist = new Float64Array(n * 2 * M);
-      this.pos = new Int32Array(n);
+      this.hist.fill(0);
     } else {
-      for (const i of changed) {
-        this.hist.fill(0, i * 2 * M, (i + 1) * 2 * M);
-        this.pos[i] = 0;
-      }
+      for (const i of changed) this.hist.fill(0, i * this.hs, (i + 1) * this.hs);
     }
-    this.taps = new Float64Array(n * M);
-    this.firLen = new Int32Array(n);
+    this.taps.fill(0);
     for (let i = 0; i < n; i++) {
       const raw = this.rawTaps[i];
-      const base = i * M;
+      const base = i * this.ts;
       let len = 0;
-      for (let t = 0; t < raw.length; t++) {
-        const v = this.mixWet[i] * raw[t] + (t === 0 ? this.mixDry[i] : 0);
+      for (let t = 0; t < raw.length && t < M; t++) {
+        const v = Math.fround(this.mixWet[i] * raw[t] + (t === 0 ? this.mixDry[i] : 0));
         this.taps[base + t] = v;
         if (v !== 0) len = t + 1;
       }
       this.firLen[i] = len;
+    }
+  }
+
+  // Writes this layer's LayerDesc (see kernel/src/lib.rs) into u32[at..].
+  writeDesc(u32, at) {
+    for (let f = 0; f < LAYER_DESC_FIELDS.length; f++) {
+      const key = LAYER_DESC_FIELDS[f];
+      u32[at + f] = LAYER_DESC_NUMBERS.has(key) ? this[key] : this[key].byteOffset;
     }
   }
 
@@ -352,18 +441,17 @@ class Layer {
   }
 }
 
-// Converts a router sent from the main thread (array-of-arrays, row k =
-// target node k's weights over source nodes j) into a flat, row-major
-// Float32Array, the layout process() indexes into.
-function flattenRouter(rows, nRows, nCols) {
-  const flat = new Float32Array(nRows * nCols);
-  if (!rows) return flat;
+// Writes a router sent from the main thread (array-of-arrays, row k =
+// target node k's weights over source nodes j) into `flat`, a flat,
+// row-major (nRows x nCols) Float32Array, the layout process() indexes into.
+function flattenRouter(rows, nRows, nCols, flat) {
+  flat.fill(0);
+  if (!rows) return;
   for (let k = 0; k < nRows; k++) {
     const row = rows[k];
     if (!row) continue;
     for (let j = 0; j < nCols; j++) flat[k * nCols + j] = row[j] || 0;
   }
-  return flat;
 }
 
 class DHOProcessor extends AudioWorkletProcessor {
@@ -415,10 +503,31 @@ class DHOProcessor extends AudioWorkletProcessor {
     ];
   }
 
-  constructor() {
+  constructor(options) {
     super();
 
+    // The WASM kernel (kernel/src/lib.rs), if main.js could fetch it and
+    // this browser can run it; otherwise the JS kernel below does the same
+    // work.  AudioWorkletGlobalScope has no fetch, so main.js passes the
+    // module's bytes in.
+    this.wasm = null;
+    this.arena = null;
+    const bytes = options && options.processorOptions && options.processorOptions.wasmBytes;
+    if (bytes) {
+      try {
+        const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+        this.wasm = instance.exports;
+        this.arena = new Arena(this.wasm.memory);
+        this.wasm.seed((Math.random() * 0x100000000) >>> 0);
+      } catch (err) {
+        console.warn('dho-processor: WASM kernel unavailable, using the JS kernel', err);
+        this.wasm = null;
+        this.arena = null;
+      }
+    }
+
     this.configure(8, 8);
+    this.port.postMessage({ type: 'kernel', kernel: this.wasm ? 'wasm' : 'js' });
     this.weightSmoothing = 1 - Math.exp(-1 / (sampleRate * WEIGHT_SMOOTHING_TAU));
 
     // latest inputGain AudioParam value, kept for 'strike' messages, which
@@ -435,21 +544,32 @@ class DHOProcessor extends AudioWorkletProcessor {
     // for the whole instrument, as in parallel.py
     this.bowPhase = 0;
 
-    // per-block scratch buffers, (re)allocated by ensureScratch
-    this.blockSize = 0;
-
     this.port.onmessage = (event) => this.handleMessage(event.data);
   }
 
   configure(n1, n2) {
     this.n1 = n1;
     this.n2 = n2;
-    this.layer1 = new Layer(n1);
-    this.layer2 = new Layer(n2);
+    if (this.arena) {
+      // size everything first: growing memory would detach earlier views
+      const sizing = new SizingAlloc();
+      this.allocateState(sizing);
+      this.arena.reset(sizing.bytes + 1024);
+      this.allocateState(this.arena);
+    } else {
+      this.allocateState(HEAP_ALLOC);
+    }
+  }
+
+  // Every array the kernels touch, from `allocator` (see Arena).
+  allocateState(allocator) {
+    const { n1, n2 } = this;
+    this.layer1 = new Layer(n1, allocator);
+    this.layer2 = new Layer(n2, allocator);
     // Routing matrices are flat, row-major Float32Arrays (row k = target
     // node k's weights over source nodes j, i.e. router[k * nCols + j]).
     // tensionRouter: influence of layer1 node j's output on layer2 node k's tension
-    this.tensionRouter = new Float32Array(n2 * n1);
+    this.tensionRouter = allocator.alloc(Float32Array, n2 * n1);
     // forceRouter1: layer 1's own self-routing -- how much raw control
     // weight j (the same weight every layer routes from) drives layer-1
     // node k's own excitation. Mirrors parallel.py, where *every* layer
@@ -459,20 +579,25 @@ class DHOProcessor extends AudioWorkletProcessor {
     // forceRouter2: how much pressing/targeting layer1 node j drives layer2 node k's excitation
     this.forceRouter2 = new Float32Array(n2 * n1);
     this.targetWeights = new Float32Array(n1);
-    this.blockSize = 0;
-  }
 
-  ensureScratch(B) {
-    if (this.blockSize === B && this.z1.length === this.n1 * B && this.routed.length === this.n2 * B) return;
-    this.blockSize = B;
-    this.drive = new Float64Array(B);
-    this.kick = new Float64Array(B);
-    this.buf = new Float64Array(B);
-    this.mix = new Float64Array(B);
-    this.ticks = new Uint8Array(B);
-    this.saw = new Float64Array(B);
-    this.z1 = new Float64Array(this.n1 * B);
-    this.routed = new Float64Array(this.n2 * B);
+    // per-block buffers: instrument-wide pulse ticks and bow sawtooth (made
+    // in JS, read by either kernel), layer 1's output and the routed
+    // tension (f32, as the kernels' SIMD stages want them), the layer-2 mix
+    this.ticks = allocator.alloc(Uint8Array, BMAX);
+    this.saw = allocator.alloc(Float64Array, BMAX);
+    this.z1 = allocator.alloc(Float32Array, n1 * BMAX);
+    this.routed = allocator.alloc(Float32Array, n2 * BMAX);
+    this.mix = allocator.alloc(Float64Array, BMAX);
+    // the JS kernel's own scratch
+    this.drive = new Float64Array(BMAX);
+    this.kick = new Float64Array(BMAX);
+    this.buf = new Float32Array(BMAX);
+    // the WASM kernel's descriptors: a BlockDesc (f64 fields, then u32
+    // fields from byte 88), and a LayerDesc per layer
+    const block = allocator.alloc(Float64Array, 32);
+    this.blockF64 = block;
+    this.blockU32 = new Uint32Array(block.buffer, block.byteOffset, 64);
+    this.layerDescs = allocator.alloc(Uint32Array, 2 * 32);
   }
 
   handleMessage(msg) {
@@ -489,9 +614,9 @@ class DHOProcessor extends AudioWorkletProcessor {
       }
       this.applyNodeParams(this.layer1, p.layer1);
       this.applyNodeParams(this.layer2, p.layer2);
-      if (p.tensionRouter) this.tensionRouter = flattenRouter(p.tensionRouter, this.n2, this.n1);
-      if (p.forceRouter1) this.forceRouter1 = flattenRouter(p.forceRouter1, this.n1, this.n1);
-      if (p.forceRouter2) this.forceRouter2 = flattenRouter(p.forceRouter2, this.n2, this.n1);
+      if (p.tensionRouter) flattenRouter(p.tensionRouter, this.n2, this.n1, this.tensionRouter);
+      if (p.forceRouter1) flattenRouter(p.forceRouter1, this.n1, this.n1, this.forceRouter1);
+      if (p.forceRouter2) flattenRouter(p.forceRouter2, this.n2, this.n1, this.forceRouter2);
       this.recomputeRoutedForce();
     } else if (msg.type === 'excite') {
       for (let j = 0; j < this.n1 && j < msg.weights.length; j++) {
@@ -662,7 +787,7 @@ class DHOProcessor extends AudioWorkletProcessor {
     const L = layer.firLen[j];
     const M = layer.M;
     const taps = layer.taps;
-    const tb = j * M;
+    const tb = j * layer.ts;
     if (L <= 1) {
       // dry-only (or silent) node: no history is needed, since any change
       // of taps clears it anyway
@@ -671,19 +796,16 @@ class DHOProcessor extends AudioWorkletProcessor {
       return;
     }
     const h = layer.hist;
-    const hb = j * 2 * M;
-    let p = layer.pos[j];
+    const hb = j * layer.hs;
+    for (let i = 0; i < B; i++) h[hb + M + i] = x[off + i];
     for (let i = 0; i < B; i++) {
-      p = p === 0 ? M - 1 : p - 1;
-      const v = x[off + i];
-      h[hb + p] = v;
-      h[hb + p + M] = v;
-      const q = hb + p;
+      const q = hb + M + i;
       let s = 0;
-      for (let t = 0; t < L; t++) s += taps[tb + t] * h[q + t];
+      for (let t = 0; t < L; t++) s += taps[tb + t] * h[q - t];
       x[off + i] = s;
     }
-    layer.pos[j] = p;
+    // keep the last M inputs as the next block's history
+    h.copyWithin(hb, hb + B, hb + B + M);
   }
 
   // Envelope-engine (legacy / 'envelope') oscillator for node j over the
@@ -864,99 +986,53 @@ class DHOProcessor extends AudioWorkletProcessor {
   // output_gain is summed (not averaged) into the output.  The legacy
   // engine routes layer 1's filtered output unsaturated, and averages
   // layer 2 (by sqrt(n2)) into a final tanh.
-  process(inputs, outputs, parameters) {
-    const output = outputs[0];
-    const channel = output && output[0];
-    if (!channel) return true;
-    const B = channel.length;
-    this.ensureScratch(B);
+  // Fills the WASM kernel's BlockDesc (everything but the block length)
+  // and LayerDescs -- see kernel/src/lib.rs for the layout.
+  writeBlockDesc(k) {
+    const f = this.blockF64;
+    f[0] = k.dt;
+    f[1] = k.maxOmega;
+    f[2] = k.modDepth;
+    f[3] = k.forceScale;
+    f[4] = k.driveMul;
+    f[5] = k.noiseScale;
+    f[6] = k.bowScale;
+    f[7] = this.engine.timeScale;
+    f[8] = this.engine.outputGain1;
+    f[9] = this.weightSmoothing;
+    f[10] = PULSE_ENERGY_SCALE;
+    const u = this.blockU32;
+    // u[22] is the block length, set per chunk
+    u[23] = k.legacy ? 1 : 0;
+    u[24] = k.resonator ? 1 : 0;
+    u[25] = k.mode1;
+    u[26] = k.mode2;
+    const descs = this.layerDescs;
+    this.layer1.writeDesc(descs, 0);
+    this.layer2.writeDesc(descs, 32);
+    u[27] = descs.byteOffset;
+    u[28] = descs.byteOffset + 32 * 4;
+    u[29] = this.tensionRouter.byteOffset;
+    u[30] = this.z1.byteOffset;
+    u[31] = this.routed.byteOffset;
+    u[32] = this.mix.byteOffset;
+    u[33] = this.ticks.byteOffset;
+    u[34] = this.saw.byteOffset;
+  }
 
-    const masterGain = parameters.masterGain[0];
-    const modDepth = parameters.modDepth[0];
-    const inputGain = parameters.inputGain[0];
-    this.inputGain = inputGain;
-    const dt = 1 / sampleRate;
-    const eng = this.engine;
-    const legacy = eng.type === 'legacy';
-    const resonator = eng.type === 'resonator';
+  // The JS kernel: one chunk of B <= BMAX samples, layer 1 into z1, the
+  // tension routing into routed, layer 2's per-node outputs summed into
+  // mix -- the same work as `process` in kernel/src/lib.rs.
+  renderJs(B, k) {
+    const { dt, maxOmega, modDepth, forceScale, driveMul, noiseScale, bowScale, legacy, resonator, mode1, mode2 } = k;
     const n1 = this.n1;
     const n2 = this.n2;
     const l1 = this.layer1;
     const l2 = this.layer2;
-
-    const nyquist = legacy ? 0.5 / dt : Math.min(0.5 / dt, 0.5 * eng.trainSampleRate);
-    const maxOmega = TWO_PI * MAX_OMEGA_FRACTION * nyquist;
-
-    // --- per-block drive settings ---------------------------------------
-    // forceScale: routed control weight -> force (before excitationGain);
-    // driveMul: force -> the oscillator's drive term (before / mass).
-    let forceScale;
-    let driveMul = 1;
-    let noiseScale = 0;
-    let bowScale = 0;
-    let mode1;
-    let mode2;
-    if (legacy) {
-      forceScale = inputGain;
-      mode1 = driveModeFor(this.excitationMode);
-      // legacy layer 2 is always continuously driven, whatever the mode
-      mode2 = DRIVE_SUSTAINED;
-    } else {
-      forceScale = inputGain * eng.forceScale;
-      if (resonator) {
-        mode1 = mode2 = DRIVE_RESONATOR;
-        // parallel.py scales noise and bow so one control frame of either
-        // carries a strike's energy (1 / sqrt(control_rate), plus sqrt(3) to
-        // make each unit variance).  Running faster than the training rate, a
-        // resonator's per-sample decay is proportionally smaller, so it
-        // accumulates more of a sustained drive: noise power by rateScale^-1,
-        // a periodic (bow) drive's amplitude by rateScale^-1.  Undo both.
-        const rateScale = eng.trainSampleRate / sampleRate;
-        const sustainScale = 1 / Math.sqrt(eng.controlRate);
-        noiseScale = Math.sqrt(3) * sustainScale * Math.sqrt(rateScale) * eng.excitationMix[1];
-        bowScale = Math.sqrt(3) * sustainScale * rateScale * eng.excitationMix[2];
-      } else {
-        mode1 = mode2 = driveModeFor(this.excitationMode);
-        // the envelope engine's continuous force: parallel.py adds force / mass
-        // to the envelope once per control frame, i.e. trainSampleRate /
-        // controlRate times a second (see envelopeBlock's units)
-        driveMul = eng.trainSampleRate / eng.controlRate;
-      }
-    }
-
-    // --- instrument-wide per-sample streams -------------------------------
-    // 'pulse' mode ticks on its own clock, independent of any incoming
-    // messages -- each tick is a periodic energy bump rather than a
-    // continuous force, amplitude-scaled by whichever nodes are currently
-    // held.
-    if (!resonator && this.excitationMode === 'pulse') {
-      const ticks = this.ticks;
-      for (let i = 0; i < B; i++) {
-        this.pulsePhase += this.pulseRate * dt;
-        if (this.pulsePhase >= 1) {
-          this.pulsePhase -= 1;
-          ticks[i] = 1;
-        } else {
-          ticks[i] = 0;
-        }
-      }
-    }
-    if (resonator && bowScale !== 0) {
-      // the bow's rate, capped as sample_rate_dho.sawtooth_excitation does
-      // (to [1e-5, 0.5] cycles per *training* sample)
-      const bowHz = Math.min(Math.max(eng.bowHz, 1e-5 * eng.trainSampleRate), 0.5 * eng.trainSampleRate);
-      const bowInc = Math.min(bowHz * dt, 0.5);
-      const saw = this.saw;
-      for (let i = 0; i < B; i++) {
-        this.bowPhase += bowInc;
-        this.bowPhase -= Math.floor(this.bowPhase);
-        saw[i] = 2 * this.bowPhase - 1 - polyBlep(this.bowPhase, bowInc);
-      }
-    }
+    const outputGain1 = this.engine.outputGain1;
 
     // --- layer 1, node by node --------------------------------------------
     const z1 = this.z1;
-    const outputGain1 = eng.outputGain1;
     for (let j = 0; j < n1; j++) {
       const m = l1.mass[j];
       const fs = forceScale * l1.excitationGain[j];
@@ -1014,29 +1090,135 @@ class DHOProcessor extends AudioWorkletProcessor {
       for (let i = 0; i < B; i++) mix[i] += Math.tanh(buf[i] * g);
     }
 
-    // --- output ------------------------------------------------------------
+  }
+
+  process(inputs, outputs, parameters) {
+    const output = outputs[0];
+    const channel = output && output[0];
+    if (!channel) return true;
+    const total = channel.length;
+
+    const masterGain = parameters.masterGain[0];
+    const modDepth = parameters.modDepth[0];
+    const inputGain = parameters.inputGain[0];
+    this.inputGain = inputGain;
+    const dt = 1 / sampleRate;
+    const eng = this.engine;
+    const legacy = eng.type === 'legacy';
+    const resonator = eng.type === 'resonator';
+    const n2 = this.n2;
+
+    const nyquist = legacy ? 0.5 / dt : Math.min(0.5 / dt, 0.5 * eng.trainSampleRate);
+    const maxOmega = TWO_PI * MAX_OMEGA_FRACTION * nyquist;
+
+    // --- per-block drive settings ---------------------------------------
+    // forceScale: routed control weight -> force (before excitationGain);
+    // driveMul: force -> the oscillator's drive term (before / mass).
+    let forceScale;
+    let driveMul = 1;
+    let noiseScale = 0;
+    let bowScale = 0;
+    let mode1;
+    let mode2;
     if (legacy) {
-      // average rather than sum so overall loudness doesn't scale with node
-      // count, then a final soft clip as a safety margin (not a modeled
-      // nonlinearity -- the per-node tanh above is the faithful one).
-      const scale = n2 > 0 ? masterGain / Math.sqrt(n2) : 0;
-      for (let i = 0; i < B; i++) channel[i] = Math.tanh(mix[i] * scale);
+      forceScale = inputGain;
+      mode1 = driveModeFor(this.excitationMode);
+      // legacy layer 2 is always continuously driven, whatever the mode
+      mode2 = DRIVE_SUSTAINED;
     } else {
-      const scale = eng.outputGain2 * masterGain;
-      const stages = this.outputFilter;
-      for (let i = 0; i < B; i++) {
-        let x = mix[i] * scale;
-        if (stages) {
-          for (let s = 0; s < stages.length; s++) {
-            const st = stages[s];
-            // transposed direct form II
-            const y = st.b0 * x + st.s1;
-            st.s1 = st.b1 * x - st.a1 * y + st.s2;
-            st.s2 = st.b2 * x - st.a2 * y;
-            x = y;
+      forceScale = inputGain * eng.forceScale;
+      if (resonator) {
+        mode1 = mode2 = DRIVE_RESONATOR;
+        // parallel.py scales noise and bow so one control frame of either
+        // carries a strike's energy (1 / sqrt(control_rate), plus sqrt(3) to
+        // make each unit variance).  Running faster than the training rate, a
+        // resonator's per-sample decay is proportionally smaller, so it
+        // accumulates more of a sustained drive: noise power by rateScale^-1,
+        // a periodic (bow) drive's amplitude by rateScale^-1.  Undo both.
+        const rateScale = eng.trainSampleRate / sampleRate;
+        const sustainScale = 1 / Math.sqrt(eng.controlRate);
+        noiseScale = Math.sqrt(3) * sustainScale * Math.sqrt(rateScale) * eng.excitationMix[1];
+        bowScale = Math.sqrt(3) * sustainScale * rateScale * eng.excitationMix[2];
+      } else {
+        mode1 = mode2 = driveModeFor(this.excitationMode);
+        // the envelope engine's continuous force: parallel.py adds force / mass
+        // to the envelope once per control frame, i.e. trainSampleRate /
+        // controlRate times a second (see envelopeBlock's units)
+        driveMul = eng.trainSampleRate / eng.controlRate;
+      }
+    }
+
+    const pulse = !resonator && this.excitationMode === 'pulse';
+    // the bow's rate, capped as sample_rate_dho.sawtooth_excitation does
+    // (to [1e-5, 0.5] cycles per *training* sample)
+    const bowHz = Math.min(Math.max(eng.bowHz, 1e-5 * eng.trainSampleRate), 0.5 * eng.trainSampleRate);
+    const bowInc = Math.min(bowHz * dt, 0.5);
+    const k = {
+      dt, maxOmega, modDepth, forceScale, driveMul, noiseScale, bowScale, legacy, resonator, mode1, mode2,
+    };
+    if (this.wasm) this.writeBlockDesc(k);
+
+    for (let start = 0; start < total; start += BMAX) {
+      const B = Math.min(BMAX, total - start);
+      // --- instrument-wide per-sample streams -------------------------------
+      // 'pulse' mode ticks on its own clock, independent of any incoming
+      // messages -- each tick is a periodic energy bump rather than a
+      // continuous force, amplitude-scaled by whichever nodes are currently
+      // held.
+      if (pulse) {
+        const ticks = this.ticks;
+        for (let i = 0; i < B; i++) {
+          this.pulsePhase += this.pulseRate * dt;
+          if (this.pulsePhase >= 1) {
+            this.pulsePhase -= 1;
+            ticks[i] = 1;
+          } else {
+            ticks[i] = 0;
           }
         }
-        channel[i] = softLimit(x);
+      }
+      if (resonator && bowScale !== 0) {
+        const saw = this.saw;
+        for (let i = 0; i < B; i++) {
+          this.bowPhase += bowInc;
+          this.bowPhase -= Math.floor(this.bowPhase);
+          saw[i] = 2 * this.bowPhase - 1 - polyBlep(this.bowPhase, bowInc);
+        }
+      }
+
+      // --- the kernel: layer 1, tension routing, layer 2 into this.mix ----
+      if (this.wasm) {
+        this.blockU32[22] = B;
+        this.wasm.process(this.blockF64.byteOffset);
+      } else {
+        this.renderJs(B, k);
+      }
+
+      // --- output ------------------------------------------------------------
+      const mix = this.mix;
+      if (legacy) {
+        // average rather than sum so overall loudness doesn't scale with node
+        // count, then a final soft clip as a safety margin (not a modeled
+        // nonlinearity -- the per-node tanh above is the faithful one).
+        const scale = n2 > 0 ? masterGain / Math.sqrt(n2) : 0;
+        for (let i = 0; i < B; i++) channel[start + i] = Math.tanh(mix[i] * scale);
+      } else {
+        const scale = eng.outputGain2 * masterGain;
+        const stages = this.outputFilter;
+        for (let i = 0; i < B; i++) {
+          let x = mix[i] * scale;
+          if (stages) {
+            for (let s = 0; s < stages.length; s++) {
+              const st = stages[s];
+              // transposed direct form II
+              const y = st.b0 * x + st.s1;
+              st.s1 = st.b1 * x - st.a1 * y + st.s2;
+              st.s2 = st.b2 * x - st.a2 * y;
+              x = y;
+            }
+          }
+          channel[start + i] = softLimit(x);
+        }
       }
     }
 

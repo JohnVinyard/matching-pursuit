@@ -252,6 +252,7 @@ export async function startMotionMode(overlayEl) {
     await bridge.startAudio();
     const ctx = bridge.getAudioContext();
     log(`audio ${ctx.state} @ ${ctx.sampleRate} Hz, engine ${bridge.currentEngineType?.() ?? '?'},` +
+      ` kernel ${bridge.currentKernel?.() ?? '?'},` +
       ` excitation ${bridge.state.excitationMode}, n1 ${bridge.state.n1}`);
     bridge.getWorkletNode()?.addEventListener('processorerror', (e) => log(`worklet error: ${e.message || e}`, 'err'));
   } catch (err) {

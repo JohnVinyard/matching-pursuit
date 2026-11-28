@@ -3,7 +3,8 @@ import math
 import struct
 from builtins import enumerate
 from dataclasses import dataclass
-from typing import Iterable, Tuple, Callable, List
+from typing import Iterable, Tuple, Callable, List, Union
+from urllib.parse import urlunparse, quote
 
 from conjure import LmdbCollection, SupportedContentType, NumpySerializer, NumpyDeserializer, IdentitySerializer, IdentityDeserializer, loggers, serve_conjure
 import numpy as np
@@ -49,7 +50,7 @@ BASE_RESONANCE = 0.02
 FORWARD_FORCE = False
 CHANNELS = 128
 
-LEARNING_RATE = 1e-3
+LEARNING_RATE = 1e-4
 
 TENSION_EXPONENT_RANGE = (4.0, 9.0)
 
@@ -141,7 +142,7 @@ TRANSFORMER_LEVEL_MODE = 'relative'
 # ENCODER_ARCH is 'unet', since that path has no attn/latents_attn at all.
 USE_ATTENTION_NORM = True
 
-N_NODES = 64
+N_NODES = 32
 
 # analysis arch
 DO_NORM = False
@@ -169,7 +170,7 @@ MAX_NORM_BEFORE_LOSS = False
 # entropy_deficit), which pushes the target/recon spectrogram residual
 # toward unstructured, uniform noise, regardless of its scale -- ported
 # from jax_ae.py's --information-coeff. 0 disables it entirely.
-INFORMATION_COEFF = 0
+INFORMATION_COEFF = 1
 
 FILTER_SIZE = 256
 
@@ -218,7 +219,7 @@ MIN_OMEGA_SAMPLERATE = 22050
 #                     EXCITATIONS).
 #                     Same parameters, same output form, so the two can be
 #                     A/B'd directly.
-INTEGRATOR = 'control_rate'
+INTEGRATOR = 'sample_rate'
 
 # 'sample_rate' only: the excitations the (routed) control-rate forces can
 # drive each node with.  Which one -- or what blend -- is no longer a CLI
@@ -2907,12 +2908,12 @@ def _layer_web_nodes(
     ]
 
 
-def encode_share_state_url(controller: 'LayerController', samplerate: int = 22050) -> str:
+def encode_share_state_bytes(controller: 'LayerController', samplerate: int = 22050) -> bytes:
     """
-    Builds a `#p=...` URL fragment (what main.js's buildShareUrl appends to
-    the page URL; fragments never reach the server, so its URL length
-    limits don't apply -- main.js still reads old `?p=` links too) encoding `controller`'s current instrument, in
-    the exact binary layout main.js's encodeShareState produces. Assumes
+    Encodes `controller`'s current instrument in the exact binary layout
+    main.js's encodeShareState produces: what a `#p=...` share link carries
+    base64-encoded (encode_share_state_url), and what a `?uri=...` link's
+    file holds as-is (ShareUploader). Assumes
     exactly 2 layers (layer 1 = FM modulator, layer 2 = the only audible
     one), matching the web demo's topology, and the direct (non-dictionary)
     tension path (USE_TENSION_DICTIONARY=False).
@@ -3042,8 +3043,61 @@ def encode_share_state_url(controller: 'LayerController', samplerate: int = 2205
             for v in row:
                 body += struct.pack('<h', _share_quantize_i16(v, scale))
 
-    encoded = base64.urlsafe_b64encode(bytes(body)).decode('ascii').rstrip('=')
+    return bytes(body)
+
+
+def encode_share_state_url(controller: 'LayerController', samplerate: int = 22050) -> str:
+    """
+    Builds a `#p=...` URL fragment (what main.js's buildShareUrl appends to
+    the page URL; fragments never reach the server, so its URL length
+    limits don't apply -- main.js still reads old `?p=` links too) encoding
+    `controller`'s current instrument (see encode_share_state_bytes).
+    """
+    return share_fragment(encode_share_state_bytes(controller, samplerate))
+
+
+def share_fragment(state: bytes) -> str:
+    """The `#p=...` fragment for an encode_share_state_bytes result."""
+    encoded = base64.urlsafe_b64encode(state).decode('ascii').rstrip('=')
     return f'#p={encoded}'
+
+
+# overfit_direct uploads each exported instrument to this public,
+# CORS-enabled S3 bucket (created if needed), so the demo can load it by
+# URL -- `?uri=https://<bucket>.s3.amazonaws.com/<key>` -- instead of the
+# whole instrument riding in the link.  Override with --share-bucket.
+SHARE_S3_BUCKET = 'matching-pursuit-dho-instruments'
+
+
+class ShareUploader:
+    """
+    Pushes encode_share_state_bytes results to an S3 conjure collection.
+    Each is stored under a key derived from its content, so the URI is
+    permanent and re-uploading an unchanged instrument is a no-op.  Any
+    failure (no AWS credentials, no network, ...) disables uploads with a
+    warning rather than stopping training: the `#p=` link still works.
+    """
+
+    def __init__(self, bucket: str):
+        self.bucket = bucket
+        self.logger = None
+        try:
+            collection = conjure.S3Collection(bucket, is_public=True, cors_enabled=True)
+            self.logger = conjure.logger(
+                'dhoinstrument', 'application/octet-stream', lambda state: state, collection)
+        except Exception as e:
+            print(f'[share] S3 uploads disabled -- could not open bucket {bucket!r}: {e}')
+
+    def __call__(self, state: bytes) -> Union[str, None]:
+        """Uploads `state`, returning its public URI, or None if uploads are off or this one failed."""
+        if self.logger is None:
+            return None
+        try:
+            _, meta = self.logger.result_and_meta(state)
+            return urlunparse(meta.public_uri)
+        except Exception as e:
+            print(f'[share] S3 upload to {self.bucket!r} failed: {e}')
+            return None
 
 
 def _copy_to_clipboard(text: str) -> bool:
@@ -3072,13 +3126,18 @@ SHARE_HTML_PATH = 'parallel.html'
 SHARE_HTML_DEFAULT_BASE_URL = 'https://blog.cochlea.xyz/dho-synth'
 
 
-def _write_share_html(query: str, iteration: int, path: str = SHARE_HTML_PATH) -> None:
+def _write_share_html(
+        query: str, iteration: int, uri: Union[str, None] = None, path: str = SHARE_HTML_PATH) -> None:
     """
-    (Over)writes a tiny standalone HTML page with a clickable link to the web
-    demo loaded with `query` (a `#p=...` string from encode_share_state_url).
-    The base URL is editable via a text input; the link's displayed text is
-    an abbreviated form of the full URL, with a QR code (via the
-    qrcode-generator CDN script) for opening it on a phone.
+    (Over)writes a tiny standalone HTML page with clickable links to the web
+    demo loaded with this instrument: `query` (a `#p=...` string from
+    encode_share_state_url) carries the whole instrument in the link, and,
+    when the instrument was also uploaded (ShareUploader), a much shorter
+    `?uri=...` link loads it from `uri`.  The base URL is editable via a
+    text input; each link's displayed text is an abbreviated form of the
+    full URL, with a QR code (via the qrcode-generator CDN script) for
+    opening one on a phone -- the `uri` link when there is one, since it
+    makes a far smaller code.
     """
     import json
     page = f'''<!doctype html>
@@ -3096,28 +3155,43 @@ def _write_share_html(query: str, iteration: int, path: str = SHARE_HTML_PATH) -
 </head>
 <body>
 <label>Base URL <input id="base" type="text" value="{SHARE_HTML_DEFAULT_BASE_URL}"></label>
-<p>Iteration {iteration}: <a id="link" href="#" target="_blank" rel="noopener"></a></p>
+<p>Iteration {iteration}</p>
+<p id="uri-row" hidden>From S3 (<code>uri</code>): <a id="uri-link" href="#" target="_blank" rel="noopener"></a></p>
+<p>Embedded (<code>p</code>): <a id="link" href="#" target="_blank" rel="noopener"></a></p>
 <div id="qr"></div>
 <script>
   const query = {json.dumps(query)};
+  const uri = {json.dumps(uri)};
   const base = document.getElementById('base');
   const link = document.getElementById('link');
-  function abbreviate(url) {{
-    const i = url.indexOf('#p=');
-    const head = url.slice(0, i + 3);
-    const p = url.slice(i + 3);
+  const uriLink = document.getElementById('uri-link');
+  document.getElementById('uri-row').hidden = !uri;
+  function abbreviate(url, marker) {{
+    const i = url.indexOf(marker);
+    if (i < 0) return url;
+    const head = url.slice(0, i + marker.length);
+    const p = url.slice(i + marker.length);
     return p.length <= 24 ? url : head + p.slice(0, 12) + '\\u2026' + p.slice(-8);
   }}
+  function setLink(el, url, marker) {{
+    el.href = url;
+    el.textContent = abbreviate(url, marker);
+    el.title = url;
+  }}
   function update() {{
-    const url = base.value.trim() + query;
-    link.href = url;
-    link.textContent = abbreviate(url);
-    link.title = url;
+    const b = base.value.trim();
+    const url = b + query;
+    setLink(link, url, '#p=');
+    let qrUrl = url;
+    if (uri) {{
+      qrUrl = b + (b.includes('?') ? '&' : '?') + 'uri=' + encodeURIComponent(uri);
+      setLink(uriLink, qrUrl, 'uri=');
+    }}
     const qrEl = document.getElementById('qr');
     try {{
       // type 0 = smallest QR version that fits; 'L' = max data capacity
       const qr = qrcode(0, 'L');
-      qr.addData(url);
+      qr.addData(qrUrl);
       qr.make();
       qrEl.innerHTML = qr.createSvgTag({{ cellSize: 4, margin: 4, scalable: true }});
     }} catch (e) {{
@@ -3136,7 +3210,7 @@ def _write_share_html(query: str, iteration: int, path: str = SHARE_HTML_PATH) -
 
 # how often (in iterations) overfit_osc emits a share link for the
 # instrument it's currently fitting; see encode_share_state_url
-SHARE_EXPORT_EVERY = 5000
+SHARE_EXPORT_EVERY = 500
 
 
 def signed_control_image(x: torch.Tensor) -> torch.Tensor:
@@ -3157,7 +3231,9 @@ def signed_control_image(x: torch.Tensor) -> torch.Tensor:
 EXCITATION_HISTORY = 100
 
 
-def overfit_osc(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, share_html: bool = False):
+def overfit_osc(
+        n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, share_html: bool = False,
+        share_bucket: Union[str, None] = SHARE_S3_BUCKET):
 
     control_rate = 512
 
@@ -3168,6 +3244,9 @@ def overfit_osc(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, sha
         control_rate=control_rate,
         n_to_keep=n_to_keep
     ).to(device)
+
+    # exported instruments also go to S3, for `?uri=` links (see ShareUploader)
+    share_uploader = ShareUploader(share_bucket) if share_bucket else None
 
     def logger_factory(collection):
 
@@ -3266,11 +3345,17 @@ def overfit_osc(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, sha
 
         if iteration > 0 and iteration % SHARE_EXPORT_EVERY == 0:
             try:
-                query = encode_share_state_url(model)
+                state = encode_share_state_bytes(model)
+                query = share_fragment(state)
                 print(f'[share] iteration {iteration}: {query}')
-                _copy_to_clipboard(query)
+                uri = share_uploader(state) if share_uploader else None
+                if uri:
+                    uri_query = f'?uri={quote(uri, safe="")}'
+                    print(f'[share] iteration {iteration}: uploaded to {uri}, link: {SHARE_HTML_DEFAULT_BASE_URL}{uri_query}')
+                # the short link when there is one
+                _copy_to_clipboard(uri_query if uri else query)
                 if share_html:
-                    _write_share_html(query, iteration)
+                    _write_share_html(query, iteration, uri)
             except Exception as e:
                 print(f'[share] failed to export share link at iteration {iteration}: {e}')
 
@@ -3359,6 +3444,10 @@ if __name__ == '__main__':
     parser.add_argument(
         '--share-html', action='store_true',
         help=f'overfit_direct only: (over)write {SHARE_HTML_PATH} with a clickable share link each time one is exported')
+    parser.add_argument(
+        '--share-bucket', default=SHARE_S3_BUCKET,
+        help='overfit_direct only: the public S3 bucket each exported instrument is also uploaded to, '
+             "for short `?uri=` share links (created if it doesn't exist); '' disables uploads")
 
     args = parser.parse_args()
 
@@ -3409,7 +3498,8 @@ if __name__ == '__main__':
             n_samples=2 ** 17,
             n_layers=2,
             n_to_keep=N_TO_KEEP,
-            share_html=args.share_html)
+            share_html=args.share_html,
+            share_bucket=args.share_bucket or None)
     elif args.mode == 'test':
         batch = 3
         dim = 64

@@ -359,18 +359,29 @@ def atom_audition(
     return np.concatenate(chunks)
 
 
-def print_bands(bands: List[Band], n_atoms: int, n_samples: int, samplerate: int):
+def event_bits(band: Band, n_atoms: int, amp_bits: int) -> int:
+    """
+    Naive, fixed-length cost of one event: an atom index, an (exact, sample
+    level) start position within the band, and an amplitude.  No entropy
+    coding, and the dictionaries themselves are free.
+    """
+    index_bits = int(np.ceil(np.log2(n_atoms)))
+    position_bits = int(np.ceil(np.log2(band.n_valid)))
+    return index_bits + position_bits + amp_bits
+
+
+def print_bands(bands: List[Band], n_atoms: int, n_samples: int, samplerate: int, amp_bits: int):
     atom_seconds = bands[0].atom_size / bands[0].size * n_samples / samplerate
     print(f'{len(bands)} bands, {n_atoms} atoms each, every atom {atom_seconds * 1000:.1f}ms long')
     print(f'{"band":>6} {"atom":>6} {"pass bins":>10} {"coeffs":>7} {"% bins":>7} '
-          f'{"positions":>10} {"stride":>7} {"search cost":>12} {"exact cost":>12}')
+          f'{"positions":>10} {"stride":>7} {"search cost":>12} {"exact cost":>12} {"bits/event":>11}')
     for b in bands:
         # rough multiply-adds per step: atom products + folded inverse FFTs
         cost = n_atoms * (b.n_coeffs + b.n_positions * np.log2(b.n_positions))
         exact = n_atoms * (b.n_bins + b.size * np.log2(b.size))
         print(f'{b.size:>6} {b.atom_size:>6} {b.n_bins:>10} {b.n_coeffs:>7} '
               f'{100 * b.n_coeffs / b.n_bins:>6.1f}% {b.n_positions:>10} {b.stride:>7} '
-              f'{cost:>12.3g} {exact:>12.3g}')
+              f'{cost:>12.3g} {exact:>12.3g} {event_bits(b, n_atoms, amp_bits):>11}')
 
 
 # ---------------------------------------------------------------------------
@@ -392,7 +403,7 @@ def main():
                         help='how the number of complex coefficients used by the search grows with '
                              "band index k: 'constant' (base), 'sublinear' (base * sqrt(k + 1)), "
                              "'linear' (base * (k + 1)) or 'exponential' (base * growth ** k).  "
-                             "Always clipped to the band's passband bins")
+                             "Always clipped to the band's passband bins")  
     parser.add_argument('--coeff-base', type=int, default=None,
                         help="coefficients in the lowest band; defaults to all of the lowest band's bins")
     parser.add_argument('--coeff-growth', type=float, default=2.,
@@ -416,6 +427,12 @@ def main():
     parser.add_argument('--save-every', type=int, default=100)
     parser.add_argument('--report-every', type=int, default=25,
                         help='print per-band SNR, timing and atom usage every this many steps')
+    parser.add_argument('--amp-bits', type=int, default=32,
+                        help='bits per event amplitude, for the compression readout (32 = the float32 '
+                             'actually used; smaller values assume quantization, which is NOT applied '
+                             'to the reconstruction)')
+    parser.add_argument('--wav-bits', type=int, default=16,
+                        help='bits per sample of the mono PCM wav the compression ratio is measured against')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--collection', type=str, default='jax_multiband_mp')
     parser.add_argument('--port', type=int, default=9995)
@@ -438,7 +455,12 @@ def main():
     bands = make_bands(
         args.n_samples, args.min_band_size, args.atom_size, n_positions,
         args.coeff_schedule, coeff_base, args.coeff_growth)
-    print_bands(bands, args.n_atoms, args.n_samples, args.samplerate)
+    print_bands(bands, args.n_atoms, args.n_samples, args.samplerate, args.amp_bits)
+
+    bits_per_event = np.array([event_bits(b, args.n_atoms, args.amp_bits) for b in bands])
+    seconds = args.n_samples / args.samplerate
+    wav_bits = args.n_samples * args.wav_bits
+    print(f'wav: {wav_bits / seconds / 1000:.1f} kbps ({args.wav_bits}-bit mono at {args.samplerate}Hz)')
 
     collection = LmdbCollection(path=args.collection)
 
@@ -515,12 +537,21 @@ def main():
         atoms_audio(atom_audition(dictionaries, all_counts, bands, args.n_samples, args.samplerate))
 
         total_snr = snr_db(np.asarray(batch), np.asarray(batch - recon))
-        print(f'{i} snr {total_snr:.2f}dB  search {band_ms.sum():.1f}ms')
+
+        # events actually used, per example (a step whose amplitude is exactly
+        # zero removed nothing, so wouldn't need to be stored)
+        n_events = np.array([(np.abs(np.asarray(amp)) > 0).sum(axis=-1).mean() for _, _, amp in all_events])
+        encoded_bits = float((n_events * bits_per_event).sum())
+        ratio = wav_bits / encoded_bits
+
+        print(f'{i} snr {total_snr:.2f}dB  '
+              f'compression {ratio:.1f}x ({encoded_bits / seconds / 1000:.1f} kbps, '
+              f'{int(n_events.sum())} events)  search {band_ms.sum():.1f}ms')
 
         if i > 0 and i % args.report_every == 0:
-            print(f'    {"band":>6} {"snr dB":>7} {"ms":>7} {"used":>5}')
-            for band, s, ms, u in zip(bands, snrs, band_ms, used):
-                print(f'    {band.size:>6} {s:>7.2f} {ms:>7.2f} {u:>5}')
+            print(f'    {"band":>6} {"snr dB":>7} {"ms":>7} {"used":>5} {"kbps":>7}')
+            for band, s, ms, u, n, b in zip(bands, snrs, band_ms, used, n_events, bits_per_event):
+                print(f'    {band.size:>6} {s:>7.2f} {ms:>7.2f} {u:>5} {n * b / seconds / 1000:>7.2f}')
 
         if args.dict_path and i > 0 and i % args.save_every == 0:
             np.savez(args.dict_path, **{f'band_{b.size}': np.asarray(d) for b, d in zip(bands, dictionaries)})
