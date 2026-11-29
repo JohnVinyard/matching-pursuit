@@ -9,9 +9,21 @@ Phase 2: freeze the dictionaries and train a plain convolutional VAE
 produces samples, not events).  Both the target and the VAE's output are
 analyzed with matching pursuit, and every event becomes a point:
 
-    [ random projection of the log-magnitude spectrum of the (windowed)
-      residual segment the event's atom explained,
+    [ features of the log-magnitude spectrum of the (windowed) residual
+      segment the event's atom explained (see --freq-feature),
       time_weight * CDF of the event's coarse time distribution ]
+
+The frequency features are scaled so that, for every band and every
+--freq-feature, squared distances measure (approximately) freq_weight times
+the mean squared log-magnitude difference per bin:
+
+    full:   the log-magnitude spectrum itself (the default)
+    random: a random projection to --proj-dim dimensions, resampled every
+            step, so its squared distances equal 'full's on average
+    pca:    the top --proj-dim principal components of each band, fit on the
+            target's segments after phase 1, plus the part outside those
+            components, down-weighted by --pca-residual-weight (so errors
+            outside the subspace still cost something; 1.0 is 'full')
 
 where the time distribution is how strongly the event's atom correlated with
 the residual at every position (the envelope of the correlation), pooled
@@ -67,20 +79,19 @@ def event_points(
         atoms: jnp.ndarray,
         atom_index: jnp.ndarray,
         position: jnp.ndarray,
-        projection: jnp.ndarray,
         band: Band,
         n_time_bins: int,
         time_sharpness: float,
-        time_weight: float) -> jnp.ndarray:
+        time_weight: float):
     """
     Re-run matching pursuit on `x` with the (discrete) choices already made,
-    computing every event's point, differentiably with respect to `x`.
+    computing every event's features, differentiably with respect to `x`.
 
     x:          (size,)
     atom_index: (n_steps,) int, held fixed
     position:   (n_steps,) int, held fixed
-    projection: (atom_size // 2 + 1, proj_dim)
-    returns:    (n_steps, proj_dim + n_time_bins)
+    returns:    log-magnitude spectra (n_steps, atom_size // 2 + 1), and
+                time features (n_steps, n_time_bins)
     """
     n = band.size
     atom_size = band.atom_size
@@ -107,7 +118,6 @@ def event_points(
         # --- frequency: what the atom explained, before it's removed ---
         segment = jax.lax.dynamic_slice(residual, (p,), (atom_size,))
         log_mag = jnp.log(MAG_EPSILON + jnp.abs(jnp.fft.rfft(segment * window)))
-        freq = log_mag @ projection
 
         # --- time: where the atom correlated, as a coarse distribution ---
         env = jnp.where(valid, jnp.abs(analytic), 0.)
@@ -120,10 +130,51 @@ def event_points(
         residual = jax.lax.dynamic_update_slice(residual, segment - amp * atoms[a], (p,))
         residual_spec = residual_spec - amp * atom_spec * shift_phasor(band, p)
 
-        return (residual, residual_spec), jnp.concatenate([freq, time_weight * cdf])
+        return (residual, residual_spec), (log_mag, time_weight * cdf)
 
-    _, points = jax.lax.scan(step, (x, jnp.fft.rfft(x)), (atom_index, position))
-    return points
+    _, (log_mag, time) = jax.lax.scan(step, (x, jnp.fft.rfft(x)), (atom_index, position))
+    return log_mag, time
+
+
+def band_features(atoms, x, key, band, n_steps, sampling, selection, n_time_bins, time_sharpness, time_weight):
+    """
+    Matching pursuit (gradients stopped) to choose events, then their
+    features (differentiable).  x: (batch, size)
+    returns: log-magnitudes (batch, n_steps, n_bins), time features (batch, n_steps, n_time_bins)
+    """
+    _, (atom_index, position, _) = encode_band(
+        jax.lax.stop_gradient(atoms), jax.lax.stop_gradient(x), key, band, n_steps, sampling, selection)
+    return jax.vmap(event_points, in_axes=(0, None, 0, 0, None, None, None, None))(
+        x, atoms, atom_index, position, band, n_time_bins, time_sharpness, time_weight)
+
+
+def fit_pca(bands, dictionaries, stream, n_batches, n_components, key, mp_args):
+    """
+    Per band, the top principal components of the target's (mean-per-bin
+    normalized) log-magnitude event spectra.
+    returns: one (n_bins, n_components) orthonormal basis per band
+    """
+    decompose = jax.jit(jax.vmap(lambda x: fft_frequency_decompose(x, bands[0].size)))
+    collected = [[] for _ in bands]
+
+    for _, batch in zip(range(n_batches), stream):
+        band_signals = decompose(batch)
+        for k, (band, x) in enumerate(zip(bands, band_signals)):
+            key, step_key = jax.random.split(key)
+            log_mag, _ = band_features(dictionaries[k], x, step_key, band, *mp_args)
+            collected[k].append(np.asarray(log_mag).reshape(-1, log_mag.shape[-1]))
+
+    bases = []
+    for band, c in zip(bands, collected):
+        data = np.concatenate(c, axis=0)
+        data = data - data.mean(axis=0, keepdims=True)
+        _, s, vt = np.linalg.svd(data, full_matrices=False)
+        n = min(n_components, vt.shape[0])
+        explained = (s[:n] ** 2).sum() / (s ** 2).sum()
+        print(f'pca band {band.size}: {data.shape[0]} segments, {data.shape[1]} bins, '
+              f'top {n} components explain {100 * explained:.1f}% of variance')
+        bases.append(jnp.asarray(vt[:n].T))
+    return bases
 
 
 def hungarian(cost: jnp.ndarray) -> jnp.ndarray:
@@ -163,21 +214,37 @@ def greedy_match(cost: jnp.ndarray) -> jnp.ndarray:
 
 def make_pointcloud_loss(
         bands: List[Band],
-        projections: List[jnp.ndarray],
         n_steps: int,
         sampling: str,
         selection: str,
         n_time_bins: int,
         time_sharpness: float,
         time_weight: float,
-        matching: str):
+        matching: str,
+        freq_feature: str,
+        freq_weight: float,
+        proj_dim: int,
+        pca_bases: List[jnp.ndarray] = None,
+        pca_residual_weight: float = 0.1):
 
-    def band_points(atoms, x, key, band, projection):
-        """x: (batch, size) -> (batch, n_steps, dim)"""
-        _, (atom_index, position, _) = encode_band(
-            jax.lax.stop_gradient(atoms), jax.lax.stop_gradient(x), key, band, n_steps, sampling, selection)
-        return jax.vmap(event_points, in_axes=(0, None, 0, 0, None, None, None, None, None))(
-            x, atoms, atom_index, position, projection, band, n_time_bins, time_sharpness, time_weight)
+    mp_args = (n_steps, sampling, selection, n_time_bins, time_sharpness, time_weight)
+
+    def freq_features(log_mag, k, key):
+        """
+        log_mag: (batch, n_steps, n_bins), already scaled so squared
+        distances are freq_weight * the mean squared difference per bin
+        """
+        if freq_feature == 'full':
+            return log_mag
+        if freq_feature == 'random':
+            # E[|P d|^2] = |d|^2, and a fresh P each step leaves no fixed blind spot
+            p = jax.random.normal(key, (log_mag.shape[-1], proj_dim)) / np.sqrt(proj_dim)
+            return log_mag @ p
+        # pca: u is orthonormal, so |d|^2 = |coeffs|^2 + |outside|^2
+        u = pca_bases[k]
+        coeffs = log_mag @ u
+        outside = log_mag - coeffs @ u.T
+        return jnp.concatenate([coeffs, np.sqrt(pca_residual_weight) * outside], axis=-1)
 
     def loss(dictionaries, target, recon, key):
         """
@@ -186,23 +253,35 @@ def make_pointcloud_loss(
         """
         target_bands = jax.vmap(lambda x: fft_frequency_decompose(x, bands[0].size))(target)
         recon_bands = jax.vmap(lambda x: fft_frequency_decompose(x, bands[0].size))(recon)
-        proj_dim = projections[0].shape[-1]
 
         total = 0.
         freq_dists, time_dists = [], []
 
         for k, band in enumerate(bands):
-            # the same key for both, so the randomized search samples the same
-            # bins for target and recon, and identical signals give identical
-            # events (a zero loss), rather than a noise floor
+            # the same keys for both, so the randomized search samples the
+            # same bins (and 'random' uses the same projection) for target and
+            # recon, and identical signals give identical points (a zero
+            # loss), rather than a noise floor
             band_key = jax.random.fold_in(key, k)
-            t_points = jax.lax.stop_gradient(
-                band_points(dictionaries[k], target_bands[k], band_key, band, projections[k]))
-            r_points = band_points(dictionaries[k], recon_bands[k], band_key, band, projections[k])
+            proj_key = jax.random.fold_in(band_key, 1)
+            scale = np.sqrt(freq_weight / (band.atom_size // 2 + 1))
 
-            # (batch, n_steps, n_steps), recon events along rows
-            diff = r_points[:, :, None, :] - t_points[:, None, :, :]
-            cost = (diff ** 2).sum(axis=-1)
+            t_mag, t_time = band_features(dictionaries[k], target_bands[k], band_key, band, *mp_args)
+            r_mag, r_time = band_features(dictionaries[k], recon_bands[k], band_key, band, *mp_args)
+
+            t_points = jax.lax.stop_gradient(
+                jnp.concatenate([freq_features(t_mag * scale, k, proj_key), t_time], axis=-1))
+            r_points = jnp.concatenate([freq_features(r_mag * scale, k, proj_key), r_time], axis=-1)
+            n_freq = r_points.shape[-1] - n_time_bins
+
+            # (batch, n_steps, n_steps), recon events along rows.  Only used
+            # to choose the assignment, so no gradients, and computed as
+            # |r|^2 + |t|^2 - 2 r.t, rather than materializing every difference
+            r_sg = jax.lax.stop_gradient(r_points)
+            cost = (
+                (r_sg ** 2).sum(axis=-1)[:, :, None]
+                + (t_points ** 2).sum(axis=-1)[:, None, :]
+                - 2 * jnp.einsum('bid,bjd->bij', r_sg, t_points))
 
             if matching == 'hungarian':
                 assignment = hungarian(cost)
@@ -213,8 +292,8 @@ def make_pointcloud_loss(
             sq = (r_points - matched) ** 2
 
             total = total + sq.sum(axis=-1).mean()
-            freq_dists.append(sq[..., :proj_dim].sum(axis=-1).mean())
-            time_dists.append(sq[..., proj_dim:].sum(axis=-1).mean())
+            freq_dists.append(sq[..., :n_freq].sum(axis=-1).mean())
+            time_dists.append(sq[..., n_freq:].sum(axis=-1).mean())
 
         return total, (jnp.stack(freq_dists), jnp.stack(time_dists))
 
@@ -343,8 +422,19 @@ def main():
     # --- point cloud loss ---
     parser.add_argument('--loss', choices=['pointcloud', 'multiband'], default='pointcloud',
                         help="loss the VAE is trained with; 'multiband' is the control")
+    parser.add_argument('--freq-feature', choices=['full', 'random', 'pca'], default='full',
+                        help="how each event's log-magnitude spectrum is featurized; see the module docstring")
+    parser.add_argument('--freq-weight', type=float, default=32.,
+                        help='frequency distances are this times the mean squared log-magnitude difference '
+                             'per bin.  32 matches the scale of the original 32-dim random projection, which '
+                             '--time-weight was balanced against')
     parser.add_argument('--proj-dim', type=int, default=32,
-                        help='dimension of the random projection of each event\'s log-magnitude spectrum')
+                        help="'random' and 'pca' only: number of dimensions/components")
+    parser.add_argument('--pca-batches', type=int, default=16,
+                        help="'pca' only: batches of target segments the components are fit on")
+    parser.add_argument('--pca-residual-weight', type=float, default=0.1,
+                        help="'pca' only: weight of the squared distance outside the principal subspace "
+                             "(0 ignores it entirely; 1 makes 'pca' identical to 'full')")
     parser.add_argument('--time-bins', type=int, default=64,
                         help="bins in each event's coarse time distribution; must divide --min-band-size")
     parser.add_argument('--time-sharpness', type=float, default=2.,
@@ -392,7 +482,7 @@ def main():
         [orig_audio, mp_recon_audio, atoms_audio, decoded_audio, prior_audio],
         port=args.port,
         n_workers=1,
-        web_components_version='0.0.101')
+        web_components_version='0.0.102')
 
     print(f'jax backend: {jax.default_backend()}, devices: {jax.devices()}')
 
@@ -415,13 +505,17 @@ def main():
             np.savez(args.dict_path, **{f'band_{b.size}': np.asarray(d) for b, d in zip(bands, dictionaries)})
 
     # --- phase 2: VAE ---
-    projections = [
-        jax.random.normal(k, (band.atom_size // 2 + 1, args.proj_dim)) / np.sqrt(band.atom_size // 2 + 1)
-        for k, band in zip(jax.random.split(proj_key, len(bands)), bands)]
+    pca_bases = None
+    if args.freq_feature == 'pca':
+        pca_bases = fit_pca(
+            bands, dictionaries, stream, args.pca_batches, args.proj_dim, proj_key,
+            (args.n_steps, args.coeff_sampling, args.selection, args.time_bins, args.time_sharpness,
+             args.time_weight))
 
     pointcloud_loss = make_pointcloud_loss(
-        bands, projections, args.n_steps, args.coeff_sampling, args.selection,
-        args.time_bins, args.time_sharpness, args.time_weight, args.matching)
+        bands, args.n_steps, args.coeff_sampling, args.selection,
+        args.time_bins, args.time_sharpness, args.time_weight, args.matching,
+        args.freq_feature, args.freq_weight, args.proj_dim, pca_bases, args.pca_residual_weight)
     multiband_loss = make_loss_func('multiband', args.samplerate)
 
     model = VAE(args.channels, args.latent_dim, args.n_layers, model_key)

@@ -1025,10 +1025,7 @@ function nodePositions(n) {
 // The "tent kernel": one active point at normalized x contributes a weight to
 // every node, falling off linearly to zero at the node's neighbors. Shared by
 // createPlane and createDualZonePlane (each sums this over all their active
-// points), and reused as-is by AR mode's 3D hand tracking -- a tracked
-// fingertip's position along a row is just another point fed into the same
-// math, so touching a sphere has exactly the same effect as a mouse/touch
-// press.
+// points), and by strikeAt.
 function tentWeights(x, n) {
   const positions = nodePositions(n);
   const halfWidth = 1 / n;
@@ -1535,11 +1532,9 @@ function wireTabs() {
 }
 
 // AR mode (ar-mode.js) is a separate ES module, loaded lazily via dynamic
-// import only when actually opened, so its three.js/MediaPipe cost is never
-// paid by default. It drives the existing plane objects' setPointer/
-// clearPointer entry points (via window.DHOSynth, set in buildPlanes())
-// exactly as real pointer events do -- it never touches worklet messages,
-// markers, or the tent kernel directly.
+// import only when actually opened, so its MediaPipe cost is never paid by
+// default. Hand-landmark motion fires strikes, random-projected onto the
+// layer-1 nodes; it reaches the worklet via window.DHOSynth.
 function wireARMode() {
   const enterBtn = document.getElementById('enterArBtn');
   const overlay = document.getElementById('ar-overlay');

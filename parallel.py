@@ -38,6 +38,7 @@ from argparse import ArgumentParser
 from matplotlib import pyplot as plt
 
 from util.weight_init import make_initializer
+from modules.mp_pointcloud_loss import MPPointCloudLoss
 from sample_rate_dho import impulse_excitation, linear_recurrence, noise_excitation, sawtooth_excitation
 
 Solution = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
@@ -2059,8 +2060,34 @@ class LayerController(nn.Module):
 
 # spiking = SpikingModel(64, 64, 64, 64, 64).to(device)
 
+# which reconstruction loss `loss_func` computes (set by --loss):
+#   'multiband'  -- L1 between multiband spectrograms (below)
+#   'pointcloud' -- the matching pursuit point cloud loss
+#                   (modules/mp_pointcloud_loss.py), using the dictionaries
+#                   at MP_DICT_PATH (set by --mp-dict-path)
+LOSS = 'multiband'
+MP_DICT_PATH = None
+
+# MPPointCloudLoss instances, built lazily (the clip length is only known at
+# the first call), keyed by n_samples
+_POINTCLOUD_LOSSES = {}
+
+
+def pointcloud_loss_for(n_samples: int) -> MPPointCloudLoss:
+    if n_samples not in _POINTCLOUD_LOSSES:
+        if MP_DICT_PATH is None:
+            raise ValueError('--loss pointcloud requires --mp-dict-path')
+        _POINTCLOUD_LOSSES[n_samples] = MPPointCloudLoss(MP_DICT_PATH, n_samples, device)
+    return _POINTCLOUD_LOSSES[n_samples]
+
+
 def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    
+    """a: the target, b: the reconstruction, each (batch, 1, n_samples)"""
+
+    if LOSS == 'pointcloud':
+        loss, _ = pointcloud_loss_for(a.shape[-1])(a, b)
+        return loss
+
     # base_loss = spiking.compute_multiband_loss(a, b, hard=True)
 
     a = flattened_multiband_spectrogram(
@@ -3448,10 +3475,22 @@ if __name__ == '__main__':
         '--share-bucket', default=SHARE_S3_BUCKET,
         help='overfit_direct only: the public S3 bucket each exported instrument is also uploaded to, '
              "for short `?uri=` share links (created if it doesn't exist); '' disables uploads")
+    parser.add_argument(
+        '--loss', choices=['multiband', 'pointcloud'], default=LOSS,
+        help="reconstruction loss, in every mode: 'multiband' spectrogram L1, or the matching pursuit "
+             "'pointcloud' loss (see LOSS and modules/mp_pointcloud_loss.py)")
+    parser.add_argument(
+        '--mp-dict-path', default=None,
+        help="--loss pointcloud only: .npz of dictionaries from jax_multiband_mp.py / jax_mp_pointcloud_vae.py")
 
     args = parser.parse_args()
 
+    if args.loss == 'pointcloud' and args.mp_dict_path is None:
+        parser.error('--loss pointcloud requires --mp-dict-path')
+
     # module scope, so this rebinds the global every function reads
+    LOSS = args.loss
+    MP_DICT_PATH = args.mp_dict_path
     USE_REVERB = not args.no_reverb
     INTEGRATOR = args.integrator
     FIXED_EXCITATION = args.excitation

@@ -112,3 +112,4 @@ parallel.html
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+dicts.npz

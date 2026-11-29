@@ -1,119 +1,58 @@
-// AR hand-tracking control surface.
+// AR hand-tracking mode: hand motion -> strike events.
 //
-// Renders the same five control "rows" the 2D UI's planes represent --
-// energy, damping (layer 1 + layer 2), tension-mod (layer 1 + layer 2) --
-// as floating 3D spheres in front of the user, and drives them from
-// two-hand, five-fingertip-per-hand webcam tracking (MediaPipe Tasks
-// Vision's HandLandmarker). A tracked fingertip's position along a row
-// feeds the *exact same* tent-kernel weight computation the 2D planes use
-// (via each plane object's setPointer/clearPointer, exposed on
-// window.DHOSynth by main.js's buildPlanes()) -- so touching a sphere has
-// exactly the same effect as a mouse/touch press. This module never posts
-// worklet messages or computes weights for real; it only ever calls into
-// the existing plane objects.
+// Modeled on web-components' convinstrument.ts. Every webcam frame, all
+// tracked hand landmarks (up to 2 hands x 21 points x 3 coords) are packed
+// into one flat vector. The frame-to-frame delta of that vector is a
+// "hand velocity". When its L2 norm crosses a threshold (and is below a
+// sanity maximum, which rejects tracking glitches), an event fires:
 //
-// Loaded as an ES module (for `three` and the MediaPipe package, both only
-// available as ESM), lazily imported by main.js (a classic script) only
-// when AR mode is actually opened.
+//   - the delta's *direction* is projected through a fixed random matrix
+//     onto the n1 layer-1 nodes and rectified (relu), giving the strike's
+//     spatial pattern -- so different gestures hit different nodes;
+//   - the delta's *norm* sets how hard it is (scaled by a gain), so faster
+//     motion strikes harder.
+//
+// After an event, a refractory period suppresses further events, so one
+// gesture doesn't fire a burst of near-identical strikes.
+//
+// Only touches the energy/strike path; damping and tension-mod keep
+// working through the normal 2D UI. Reaches the synth only through
+// window.DHOSynth (set up in main.js's buildPlanes()).
 
-import * as THREE from 'three';
 import { FilesetResolver, HandLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/+esm';
 
-// Fingertip landmark indices (MediaPipe hand-landmark convention): thumb,
-// index, middle, ring, pinky.
-const FINGERTIPS = [4, 8, 12, 16, 20];
+const LANDMARKS_PER_HAND = 21;
+const HAND_SLOTS = 2;
+const SLOT_DIM = LANDMARKS_PER_HAND * 3;
+const VEC_DIM = HAND_SLOTS * SLOT_DIM;
 
-const DEG = Math.PI / 180;
-
-// The five rows are arranged around a circle, centered in front of the
-// user, split into three equal (120 degree) arcs -- one per control type --
-// rather than stacked horizontal lines:
-//
-//               top-center (tension-mod & damping both end here)
-//                         ___
-//                     .--'   '--.
-//   tension-mod   .-"             "-.   damping
-//   (left third) /                   \  (right third)
-//               |                     |
-//                '-.               .-'
-//                   '--.       .--'
-//                       '--.--'
-//                    energy (bottom third)
-//
-// Each arc is defined by the angle (standard math convention: 0 = +x/right,
-// increasing counterclockwise) at node-position 0 and node-position 1 along
-// it -- i.e. where a finger at normX=0 vs. normX=1 sits -- rather than a
-// plain [min, max], since the tension-mod arc has to sweep *backwards*
-// through the +-180 degree seam (down the left side) to reach the top; a1
-// is deliberately left "unwrapped" (outside atan2's own (-pi, pi] range) so
-// a single linear interpolation/matching scheme (see matchArcAngle) handles
-// all three arcs uniformly, seam or no seam.
-const ARCS = {
-  energy: { a0: -150 * DEG, a1: -30 * DEG },
-  damping: { a0: -30 * DEG, a1: 90 * DEG },
-  tensionMod: { a0: -150 * DEG, a1: -270 * DEG },
+// Live-tunable via the overlay's sliders. Module-level so values survive
+// leaving and re-entering AR mode within a page session.
+const config = {
+  threshold: 0.1, // min ||delta|| to fire an event
+  maxNorm: 1.0, // ||delta|| above this is treated as a tracking glitch
+  refractoryMs: 150, // dead time after an event
+  gain: 8, // peak strike weight = ||delta|| * gain
 };
 
-// Layer 1 sits on the inner ring, layer 2 on the outer ring, for the two
-// control types that have a layer pair; energy (a single layer) sits on a
-// ring in between, at the same color as the 2D UI's --accent/--rust/
-// --mustard convention.
-const INNER_RADIUS = 0.075; // meters
-const OUTER_RADIUS = 0.12; // meters
-const MID_RADIUS = (INNER_RADIUS + OUTER_RADIUS) / 2;
-const RING_GAP = OUTER_RADIUS - INNER_RADIUS;
-const RADIAL_BAND_HALF = RING_GAP * 0.45; // radial hit-test half-width for a thin (paired) ring
-const RADIAL_BAND_HYSTERESIS = RING_GAP * 0.15; // extra tolerance for the ring a finger is already bound to, so it doesn't flicker near a boundary
-// energy has no inner/outer pair to disambiguate against, so its band
-// covers the whole span the other two types split between their two rings
-// (plus the usual margin), rather than a thin band at exactly MID_RADIUS
-const ENERGY_BAND_HALF = RING_GAP / 2 + RADIAL_BAND_HALF;
+const SLOT_COLORS = ['#3f8a7d', '#d6a53f'];
+const FLASH_COLOR = '#c3693f';
+const FLASH_MS = 120;
 
-// Sized so the whole circle sits well inside the camera's view frustum at
-// PLANE_Z, with real margin to spare -- including at its widest points,
-// where damping's and tension-mod's outer ring cross true horizontal.
-const PLANE_Z = -0.6; // depth of the control rows (and the video backdrop), in front of the camera at the origin
-
-const ROW_DEFS = [
-  { id: 'tensionModL1', color: 0xd6a53f, plane: 'tensionModPlane', zone: 'top', count: (s) => s.n1, arc: ARCS.tensionMod, radius: INNER_RADIUS, bandHalf: RADIAL_BAND_HALF },
-  { id: 'tensionModL2', color: 0xd6a53f, plane: 'tensionModPlane', zone: 'bottom', count: (s) => s.n2, arc: ARCS.tensionMod, radius: OUTER_RADIUS, bandHalf: RADIAL_BAND_HALF },
-  { id: 'dampingL1', color: 0xc3693f, plane: 'dampingPlane', zone: 'top', count: (s) => s.n1, arc: ARCS.damping, radius: INNER_RADIUS, bandHalf: RADIAL_BAND_HALF },
-  { id: 'dampingL2', color: 0xc3693f, plane: 'dampingPlane', zone: 'bottom', count: (s) => s.n2, arc: ARCS.damping, radius: OUTER_RADIUS, bandHalf: RADIAL_BAND_HALF },
-  { id: 'energy', color: 0x3f8a7d, plane: 'energyPlane', zone: null, count: (s) => s.n1, arc: ARCS.energy, radius: MID_RADIUS, bandHalf: ENERGY_BAND_HALF },
-];
-
-// Same tent-kernel math as main.js's tentWeights/nodePositions (duplicated
-// here, not imported, since main.js is a classic script and this is an ES
-// module with no shared build step) -- used only for this module's own
-// visual feedback (how brightly a sphere glows), never sent anywhere.
-function nodePositions(n) {
-  const positions = [];
-  for (let j = 0; j < n; j++) positions.push((j + 0.5) / n);
-  return positions;
-}
-function tentWeights(x, n) {
-  const positions = nodePositions(n);
-  const halfWidth = 1 / n;
-  const weights = new Array(n).fill(0);
-  for (let j = 0; j < n; j++) {
-    const dist = Math.abs(x - positions[j]);
-    weights[j] = Math.max(0, 1 - dist / halfWidth);
+// Gaussian random (n x d) projection matrix.
+function randomProjection(n, d) {
+  const rows = [];
+  for (let i = 0; i < n; i++) {
+    const row = new Float32Array(d);
+    for (let j = 0; j < d; j++) {
+      // Box-Muller
+      const u = 1 - Math.random();
+      const v = Math.random();
+      row[j] = Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+    }
+    rows.push(row);
   }
-  return weights;
-}
-
-// Finds the representation of `angle` (any of angle, angle +- 2*pi) that
-// falls within the arc spanned by [a0, a1] (in either order, and possibly
-// "unwrapped" outside (-pi, pi], as the tension-mod arc is -- see ARCS),
-// or null if none does.
-function matchArcAngle(angle, a0, a1) {
-  const lo = Math.min(a0, a1);
-  const hi = Math.max(a0, a1);
-  const eps = 1e-6;
-  for (const candidate of [angle, angle + Math.PI * 2, angle - Math.PI * 2]) {
-    if (candidate >= lo - eps && candidate <= hi + eps) return candidate;
-  }
-  return null;
+  return rows;
 }
 
 let handLandmarkerPromise = null;
@@ -121,14 +60,14 @@ function getHandLandmarker() {
   if (!handLandmarkerPromise) {
     handLandmarkerPromise = (async () => {
       const vision = await FilesetResolver.forVisionTasks(
-        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm',
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/wasm',
       );
       return HandLandmarker.createFromOptions(vision, {
         baseOptions: {
           modelAssetPath:
             'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
         },
-        numHands: 2,
+        numHands: HAND_SLOTS,
         runningMode: 'VIDEO',
       });
     })();
@@ -136,11 +75,29 @@ function getHandLandmarker() {
   return handLandmarkerPromise;
 }
 
-// Module-level session state -- only one AR session runs at a time.
+// Assigns each detected hand a stable slot (by handedness), so the two
+// hands don't swap halves of the vector -- which would read as a huge
+// spurious delta -- when MediaPipe reorders its detections.
+function assignSlots(detections) {
+  const slots = new Array(HAND_SLOTS).fill(null);
+  const leftovers = [];
+  for (let i = 0; i < detections.landmarks.length; i++) {
+    const label = detections.handedness?.[i]?.[0]?.categoryName;
+    const preferred = label === 'Left' ? 0 : label === 'Right' ? 1 : -1;
+    if (preferred >= 0 && slots[preferred] === null) slots[preferred] = detections.landmarks[i];
+    else leftovers.push(detections.landmarks[i]);
+  }
+  for (const lms of leftovers) {
+    const free = slots.indexOf(null);
+    if (free >= 0) slots[free] = lms;
+  }
+  return slots;
+}
+
 let session = null;
 
 export async function startAR(overlayEl) {
-  if (session) return; // already running
+  if (session) return;
 
   const bridge = window.DHOSynth;
   if (!bridge) {
@@ -148,264 +105,215 @@ export async function startAR(overlayEl) {
     return;
   }
 
-  const video = overlayEl.querySelector('#ar-video');
-  const canvas = overlayEl.querySelector('#ar-canvas');
+  const $ = (sel) => overlayEl.querySelector(sel);
+  const video = $('#ar-video');
+  const canvas = $('#ar-canvas');
+  const ctx = canvas.getContext('2d');
+  const status = $('#ar-status');
+  const meterFill = $('#ar-meter-fill');
+  const meter = $('#ar-meter');
+  const eventRow = $('#ar-event');
+
+  const teardowns = [];
+  let cancelled = false;
+  session = {
+    teardown() {
+      cancelled = true;
+      for (const fn of teardowns.splice(0)) fn();
+    },
+  };
+
+  // --- config sliders ---------------------------------------------------
+  const sliders = [
+    ['#ar-threshold', 'threshold', (v) => v.toFixed(3)],
+    ['#ar-max', 'maxNorm', (v) => v.toFixed(2)],
+    ['#ar-refractory', 'refractoryMs', (v) => `${Math.round(v)} ms`],
+    ['#ar-gain', 'gain', (v) => v.toFixed(1)],
+  ];
+  function updateMeterMarks() {
+    meter.style.setProperty('--threshold', `${Math.min(100, (config.threshold / config.maxNorm) * 100)}%`);
+  }
+  for (const [sel, key, fmt] of sliders) {
+    const input = $(sel);
+    const label = $(`${sel}-label`);
+    input.value = config[key];
+    label.textContent = fmt(config[key]);
+    const onInput = () => {
+      config[key] = parseFloat(input.value);
+      label.textContent = fmt(config[key]);
+      updateMeterMarks();
+    };
+    input.addEventListener('input', onInput);
+    teardowns.push(() => input.removeEventListener('input', onInput));
+  }
+  updateMeterMarks();
+
+  // --- projection + event display ----------------------------------------
+  let n1 = 0;
+  let matrix = null;
+  let eventCells = [];
+  function rebuildProjection() {
+    n1 = bridge.state.n1;
+    matrix = randomProjection(n1, VEC_DIM);
+    eventRow.replaceChildren();
+    eventCells = [];
+    for (let j = 0; j < n1; j++) {
+      const cell = document.createElement('div');
+      cell.className = 'ar-event-cell';
+      cell.appendChild(document.createElement('div'));
+      eventRow.appendChild(cell);
+      eventCells.push(cell.firstChild);
+    }
+  }
+  rebuildProjection();
+  const reshuffle = $('#ar-reshuffle');
+  reshuffle.addEventListener('click', rebuildProjection);
+  teardowns.push(() => reshuffle.removeEventListener('click', rebuildProjection));
+
+  function showEvent(weights) {
+    const peak = Math.max(1e-9, ...weights);
+    for (let j = 0; j < eventCells.length; j++) {
+      eventCells[j].style.height = `${(weights[j] / peak) * 100}%`;
+    }
+  }
+
+  function trigger(delta, norm) {
+    const weights = new Array(n1);
+    let peak = 0;
+    for (let j = 0; j < n1; j++) {
+      const row = matrix[j];
+      let s = 0;
+      for (let k = 0; k < VEC_DIM; k++) s += row[k] * delta[k];
+      weights[j] = Math.max(0, s);
+      peak = Math.max(peak, weights[j]);
+    }
+    if (peak <= 0) return false;
+    const scale = (norm * config.gain) / peak;
+    for (let j = 0; j < n1; j++) weights[j] *= scale;
+
+    bridge.getWorkletNode()?.port.postMessage({ type: 'strike', weights });
+    showEvent(weights);
+    return true;
+  }
+
+  // --- audio, camera, tracker -------------------------------------------
+  status.textContent = 'Starting…';
+  await bridge.startAudio();
 
   const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+  const stopStream = () => stream.getTracks().forEach((t) => t.stop());
+  if (cancelled) {
+    stopStream();
+    return;
+  }
+  teardowns.push(stopStream);
   video.srcObject = stream;
   await new Promise((resolve) => video.addEventListener('loadeddata', resolve, { once: true }));
 
+  status.textContent = 'Loading hand tracker…';
   const handLandmarker = await getHandLandmarker();
-
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-  const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(50, 1, 0.05, 10);
-  camera.position.set(0, 0, 0);
-
-  scene.add(new THREE.AmbientLight(0xffffff, 0.6));
-  const keyLight = new THREE.DirectionalLight(0xffffff, 0.8);
-  keyLight.position.set(0, 1, 1);
-  scene.add(keyLight);
-
-  // Video backdrop: a plane, sized to exactly fill the camera's view
-  // frustum at a depth just behind the control rows, textured with the
-  // live (mirrored) webcam feed, so tracked fingertip markers visually
-  // line up with the user's real hand.
-  const videoTexture = new THREE.VideoTexture(video);
-  // THREE.VideoTexture samples the raw (un-mirrored) camera frame -- CSS
-  // transforms on the <video> element itself have no effect on it, and that
-  // <video> element is fully covered by this canvas anyway. Flip the
-  // texture's U coordinate here instead, so the rendered backdrop is
-  // mirrored to match the fingertips' own mirrored (ndcX) mapping below.
-  videoTexture.repeat.x = -1;
-  videoTexture.offset.x = 1;
-  const videoMaterial = new THREE.MeshBasicMaterial({ map: videoTexture, depthWrite: false });
-  const videoPlane = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), videoMaterial);
-  videoPlane.position.z = PLANE_Z - 0.05;
-  scene.add(videoPlane);
+  if (cancelled) return;
+  status.textContent = '';
 
   function resize() {
-    const w = overlayEl.clientWidth;
-    const h = overlayEl.clientHeight;
-    renderer.setSize(w, h, false);
-    camera.aspect = w / h;
-    camera.updateProjectionMatrix();
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = overlayEl.clientWidth * dpr;
+    canvas.height = overlayEl.clientHeight * dpr;
+  }
+  window.addEventListener('resize', resize);
+  teardowns.push(() => window.removeEventListener('resize', resize));
+  resize();
 
-    const depth = camera.position.z - videoPlane.position.z;
-    const viewHeight = 2 * depth * Math.tan((camera.fov * Math.PI) / 360);
-    const viewWidth = viewHeight * camera.aspect;
-    videoPlane.scale.set(viewWidth, viewHeight, 1);
+  // Maps normalized image coords to canvas pixels, matching the video's
+  // `object-fit: cover` + mirrored (scaleX(-1)) presentation.
+  function toCanvas(lm) {
+    const W = canvas.width;
+    const H = canvas.height;
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const s = Math.max(W / vw, H / vh);
+    const offX = (W - vw * s) / 2;
+    const offY = (H - vh * s) / 2;
+    return [W - (lm.x * vw * s + offX), lm.y * vh * s + offY];
   }
 
-  // One Object3D per row, holding its current set of sphere meshes (rebuilt
-  // whenever that row's node count changes) plus the fingertip markers that
-  // land in its band. Every row's group sits at the same point -- the
-  // shared circle center -- since what distinguishes a row is now its arc
-  // and ring radius (ROW_DEFS), not a per-row world position.
-  const rows = ROW_DEFS.map((def) => {
-    const group = new THREE.Group();
-    group.position.set(0, 0, PLANE_Z);
-    scene.add(group);
-    return { def, group, spheres: [], lastCount: -1 };
-  });
-
-  function rebuildRow(row) {
-    for (const mesh of row.spheres) {
-      row.group.remove(mesh);
-      mesh.geometry.dispose();
-      mesh.material.dispose();
-    }
-    row.spheres = [];
-
-    const n = row.def.count(bridge.state);
-    const arcSpan = Math.abs(row.def.arc.a1 - row.def.arc.a0);
-    const arcLength = row.def.radius * arcSpan;
-    const radius = Math.min(0.012, (arcLength / n) * 0.35);
-    const geometry = new THREE.SphereGeometry(radius, 16, 12);
-    for (const t of nodePositions(n)) {
-      const angle = row.def.arc.a0 + t * (row.def.arc.a1 - row.def.arc.a0);
-      const material = new THREE.MeshStandardMaterial({
-        color: row.def.color,
-        emissive: row.def.color,
-        emissiveIntensity: 0,
-      });
-      const mesh = new THREE.Mesh(geometry, material);
-      mesh.position.x = row.def.radius * Math.cos(angle);
-      mesh.position.y = row.def.radius * Math.sin(angle);
-      row.group.add(mesh);
-      row.spheres.push(mesh);
-    }
-    row.lastCount = n;
-  }
-
-  for (const row of rows) rebuildRow(row);
-
-  function getPlane(key) {
-    return bridge.planes[key];
-  }
-
-  // Per-fingertip state: id -> { rowIndex }. Lets us (a) clear the correct
-  // plane/zone when a finger leaves a row or stops being tracked, and (b)
-  // apply RADIAL_BAND_HYSTERESIS so a finger doesn't flicker between two
-  // adjacent rings near their shared boundary.
-  const bindings = new Map();
-
-  function unbind(id) {
-    const prev = bindings.get(id);
-    if (!prev) return;
-    const row = rows[prev.rowIndex];
-    getPlane(row.def.plane).clearPointer(id);
-    bindings.delete(id);
-  }
-
-  // Which row (if any) a point at the given angle (standard math
-  // convention, from atan2) and radius (distance from the circle center)
-  // lands in: first narrowed to the rows whose arc contains the angle
-  // (exactly one control type's rows, since the three arcs exactly tile
-  // the circle), then picked by closest ring radius, same
-  // nearest-with-hysteresis scheme the old Y-band version used.
-  function findRow(id, angle, radius) {
-    const prev = bindings.get(id);
-    let best = null;
-    let bestDist = Infinity;
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (matchArcAngle(angle, row.def.arc.a0, row.def.arc.a1) === null) continue;
-      const half = row.def.bandHalf + (prev && prev.rowIndex === i ? RADIAL_BAND_HYSTERESIS : 0);
-      const dist = Math.abs(radius - row.def.radius);
-      if (dist <= half && dist < bestDist) {
-        best = i;
-        bestDist = dist;
-      }
-    }
-    return best;
-  }
-
-  // Standard NDC -> world-space unprojection onto a fixed-depth plane: cast
-  // a ray from the camera through the given NDC point, and find where it
-  // crosses z === planeZ.
-  const unprojectHelper = new THREE.Vector3();
-  function unprojectToPlane(ndcX, ndcY, planeZ) {
-    unprojectHelper.set(ndcX, ndcY, 0.5).unproject(camera);
-    const dir = unprojectHelper.sub(camera.position).normalize();
-    const t = (planeZ - camera.position.z) / dir.z;
-    return camera.position.clone().addScaledVector(dir, t);
-  }
-
+  // --- main loop ----------------------------------------------------------
+  let prev = new Float32Array(VEC_DIM);
+  let prevPresent = new Array(HAND_SLOTS).fill(false);
+  const delta = new Float32Array(VEC_DIM);
   let lastVideoTime = -1;
-  let n1n2Key = `${bridge.state.n1}:${bridge.state.n2}`;
+  let lastEventAt = -Infinity;
   let rafHandle = null;
 
   function frame() {
     rafHandle = requestAnimationFrame(frame);
+    if (bridge.state.n1 !== n1) rebuildProjection();
+    if (video.currentTime === lastVideoTime) return;
+    lastVideoTime = video.currentTime;
 
-    const key = `${bridge.state.n1}:${bridge.state.n2}`;
-    if (key !== n1n2Key) {
-      n1n2Key = key;
-      for (const row of rows) rebuildRow(row);
-    }
+    const now = performance.now();
+    const detections = handLandmarker.detectForVideo(video, now);
+    const slots = assignSlots(detections);
 
-    if (video.currentTime !== lastVideoTime) {
-      lastVideoTime = video.currentTime;
-
-      // Reset this (new video frame's) glow accumulator before re-deriving
-      // it below -- NOT on every rAF tick, since the webcam's frame rate is
-      // typically lower than the display's; resetting unconditionally would
-      // make held spheres flicker between render-only frames instead of
-      // staying lit.
-      for (const row of rows) {
-        for (const mesh of row.spheres) mesh.material.emissiveIntensity = 0;
+    const cur = new Float32Array(VEC_DIM);
+    const present = slots.map((s) => s !== null);
+    delta.fill(0);
+    let sq = 0;
+    for (let h = 0; h < HAND_SLOTS; h++) {
+      const lms = slots[h];
+      if (!lms) continue;
+      const base = h * SLOT_DIM;
+      for (let i = 0; i < LANDMARKS_PER_HAND; i++) {
+        const o = base + i * 3;
+        cur[o] = lms[i].x;
+        cur[o + 1] = lms[i].y;
+        cur[o + 2] = lms[i].z;
       }
-
-      const detections = handLandmarker.detectForVideo(video, performance.now());
-      const seen = new Set();
-
-      for (let h = 0; h < detections.landmarks.length; h++) {
-        const landmarks = detections.landmarks[h];
-        for (const tip of FINGERTIPS) {
-          const lm = landmarks[tip];
-          const id = `hand${h}-tip${tip}`;
-          seen.add(id);
-
-          // mirrored (x) to match the mirrored video backdrop; y flipped
-          // from image space (top=0) to NDC (top=+1)
-          const ndcX = 2 * (1 - lm.x) - 1;
-          const ndcY = 1 - 2 * lm.y;
-          const worldPos = unprojectToPlane(ndcX, ndcY, PLANE_Z);
-          const angle = Math.atan2(worldPos.y, worldPos.x);
-          const radius = Math.hypot(worldPos.x, worldPos.y);
-
-          const rowIndex = findRow(id, angle, radius);
-          if (rowIndex === null) {
-            unbind(id);
-            continue;
-          }
-
-          const row = rows[rowIndex];
-          const prev = bindings.get(id);
-          if (prev && prev.rowIndex !== rowIndex) unbind(id);
-
-          const n = row.def.count(bridge.state);
-          const matched = matchArcAngle(angle, row.def.arc.a0, row.def.arc.a1);
-          const normX = Math.min(1, Math.max(0, (matched - row.def.arc.a0) / (row.def.arc.a1 - row.def.arc.a0)));
-          getPlane(row.def.plane).setPointer(id, normX, row.def.zone ?? undefined);
-          bindings.set(id, { rowIndex });
-
-          const weights = tentWeights(normX, n);
-          for (let j = 0; j < n; j++) {
-            row.spheres[j].material.emissiveIntensity = Math.max(
-              row.spheres[j].material.emissiveIntensity,
-              weights[j],
-            );
-          }
-        }
-      }
-
-      for (const id of Array.from(bindings.keys())) {
-        if (!seen.has(id)) unbind(id);
+      // A hand that just appeared has no previous position; leave its
+      // part of the delta at zero rather than reading entry as motion.
+      if (!prevPresent[h]) continue;
+      for (let k = base; k < base + SLOT_DIM; k++) {
+        delta[k] = cur[k] - prev[k];
+        sq += delta[k] * delta[k];
       }
     }
+    const norm = Math.sqrt(sq);
+    prev = cur;
+    prevPresent = present;
 
-    renderer.render(scene, camera);
+    let fired = false;
+    const refractory = now - lastEventAt < config.refractoryMs;
+    if (!refractory && norm > config.threshold && norm < config.maxNorm) {
+      fired = trigger(delta, norm);
+      if (fired) lastEventAt = now;
+    }
+
+    meterFill.style.width = `${Math.min(100, (norm / config.maxNorm) * 100)}%`;
+    meterFill.classList.toggle('refractory', now - lastEventAt < config.refractoryMs);
+
+    // landmarks
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const flashing = now - lastEventAt < FLASH_MS;
+    const r = 4 * (window.devicePixelRatio || 1);
+    for (let h = 0; h < HAND_SLOTS; h++) {
+      const lms = slots[h];
+      if (!lms) continue;
+      ctx.fillStyle = flashing ? FLASH_COLOR : SLOT_COLORS[h];
+      for (const lm of lms) {
+        const [x, y] = toCanvas(lm);
+        ctx.beginPath();
+        ctx.arc(x, y, flashing ? r * 1.6 : r, 0, 2 * Math.PI);
+        ctx.fill();
+      }
+    }
   }
 
-  window.addEventListener('resize', resize);
-  resize();
   frame();
-
-  session = {
-    stream,
-    renderer,
-    rows,
-    bindings,
-    unbind,
-    cancel: () => cancelAnimationFrame(rafHandle),
-    resize,
-  };
+  teardowns.push(() => cancelAnimationFrame(rafHandle));
 }
 
 export function stopAR() {
   if (!session) return;
-
-  session.cancel();
-  window.removeEventListener('resize', session.resize);
-
-  // Clear every currently-bound fingertip so nothing is left "stuck on" --
-  // unlike this user's own prior hand-tracking demo code elsewhere, which
-  // never does this.
-  for (const id of Array.from(session.bindings.keys())) session.unbind(id);
-
-  // Actually release the camera (turns off the recording indicator) --
-  // also unlike the prior precedent, which never stops its tracks either.
-  session.stream.getTracks().forEach((t) => t.stop());
-
-  for (const row of session.rows) {
-    for (const mesh of row.spheres) {
-      mesh.geometry.dispose();
-      mesh.material.dispose();
-    }
-  }
-  session.renderer.dispose();
-
+  session.teardown();
   session = null;
 }
