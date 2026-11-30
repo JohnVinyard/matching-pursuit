@@ -399,35 +399,183 @@ function physicalRouters(n1, n2, sparsity) {
   };
 }
 
+// --- Harp strategy ----------------------------------------------------------
+// Lays the control plane out like an (auto)harp: one "string" per position,
+// pitched low (left) to high (right), with every per-node property following
+// a smooth, predictable progression along that axis instead of independent
+// random draws. Each string is a carrier (layer-2 node) FM-modulated by its
+// own modulator (the layer-1 node at the same position), struck from the
+// same position -- so all three routers are diagonal, plus a small,
+// structured bleed onto neighboring strings in the force routers (see
+// harpRouter). There's nothing random to thin out, so the sparsity slider
+// is disabled under this strategy (see syncSparsityUI).
+//
+// What's random is per *instrument*, not per node: where the ladder starts
+// and how wide it spans, the modulator:carrier ratio, FM depth, the decay
+// profile, and one shared filter/drive per layer (a shared soundboard). So a
+// randomize gives a different harp, but within one harp every string is the
+// same kind of string at a different pitch.
+
+// Carrier ladder: bottom string's tensionExp, and the ladder's total span
+// (in tensionExp, i.e. log10(omega0^2) -- a span of 2 is one decade of
+// frequency, ~3.3 octaves). Strings are spaced evenly in tensionExp, i.e.
+// geometrically in frequency -- evenly in pitch, with no tuning system.
+const HARP_BASE_TENSION_EXP = [4.6, 5.6]; // bottom string ~32-100 Hz
+const HARP_SPAN_TENSION_EXP = [2, 3]; // ~3.3-5 octaves bottom to top
+
+// Modulator:carrier frequency ratio, one per instrument, applied to every
+// string (log-uniform). A fixed ratio is the classic FM way to keep timbre
+// consistent across a keyboard.
+const HARP_MOD_RATIO = [0.5, 4];
+
+// Real harp strings decay faster as they go up, but far more gently than
+// the physical strategy's FREQ_DAMPING_EXPONENT (1.5, which spans ~1000x in
+// decay rate across a 100x pitch range): bass strings ring for many seconds,
+// treble ones for about one. With mass scaled down by the same factor, as in
+// physicalLayerParams, loudness stays even across the strings.
+const HARP_DAMPING_EXPONENT = 0.5;
+
+// tensionRouter's diagonal: one FM depth per instrument (random sign), drawn
+// from the upper part of TENSION_ROUTER_RANGE's magnitude.
+const HARP_FM_DEPTH = [0.05, 0.2];
+
+function logUniform(lo, hi) {
+  return Math.exp(uniform(Math.log(lo), Math.log(hi)));
+}
+
+// Decay rate of the bottom string: log-uniform over the slower half (in log
+// terms) of the current dampBias-shifted range -- harp strings ring.
+function harpBaseDampLambda() {
+  const [lo, hi] = effectiveDampLambdaRange();
+  return logUniform(lo, Math.sqrt(lo * hi));
+}
+
+// One layer of strings at the given tensionExps, all sharing one filter,
+// drive gain, base mass and decay profile.
+function harpLayer(tensionExps) {
+  const minFreq = f0Hz(Math.min(...tensionExps));
+  const baseMass = uniform(0.3, 3);
+  const baseDampLambda = harpBaseDampLambda();
+  const gain = uniform(0.5, 3);
+  const filter = randomFilter();
+  return tensionExps.map((tensionExp) => {
+    const dampScale = Math.pow(f0Hz(tensionExp) / minFreq, HARP_DAMPING_EXPONENT);
+    return {
+      mass: baseMass / dampScale,
+      tensionExp,
+      tensionMod: 0,
+      dampLambda: baseDampLambda * dampScale,
+      dampMod: 0,
+      excitationGain: 1,
+      gain,
+      filterTaps: filter.filterTaps.slice(),
+      filterMix: filter.filterMix.slice(),
+    };
+  });
+}
+
+function harpLayers(n1, n2) {
+  const base = uniform(...HARP_BASE_TENSION_EXP);
+  const span = uniform(...HARP_SPAN_TENSION_EXP);
+  // tensionExp at fractional position t in [0, 1] along the plane
+  const ladder = (t) => base + t * span;
+  const position = (i, n) => (n > 1 ? i / (n - 1) : 0);
+  // omega0 = sqrt(10 ** tensionExp), so a frequency ratio r is an offset of
+  // 2 * log10(r) in tensionExp
+  const modOffset = 2 * Math.log10(logUniform(...HARP_MOD_RATIO));
+  return {
+    layer1: harpLayer(Array.from({ length: n1 }, (_, j) => ladder(position(j, n1)) + modOffset)),
+    layer2: harpLayer(Array.from({ length: n2 }, (_, k) => ladder(position(k, n2)))),
+  };
+}
+
+// Soundboard coupling between neighboring strings, one strength per
+// instrument: the fraction of a string's own drive that also reaches the
+// string next to it, falling off geometrically with distance (coupling^d),
+// dropped entirely below HARP_COUPLING_CUTOFF.
+//
+// This is coupling *at excitation*, not true sympathetic resonance: none of
+// the routers feeds one carrier's output into another carrier (the force
+// routers take the control plane as input, tensionRouter takes layer 1's
+// output), so striking a string also drives its neighbors a little, rather
+// than its ringing driving them over time. A real string-to-string path
+// would need a new layer-2 -> layer-2 router in the processor.
+const HARP_COUPLING = [0.05, 0.3];
+const HARP_COUPLING_CUTOFF = 1e-3;
+
+// n2 x n1, with row k centered on the column at the nearest proportional
+// position (same pairing as diagonalBiasedRouter, so n1 != n2 still works):
+// `value` on that diagonal, value * coupling^d at distance d from it.
+// coupling = 0 gives an exactly diagonal router.
+function harpRouter(n2, n1, value, coupling) {
+  return Array.from({ length: n2 }, (_, k) => {
+    const t = n2 > 1 ? k / (n2 - 1) : 0;
+    const diagJ = Math.round(t * (n1 - 1));
+    return Array.from({ length: n1 }, (_, j) => {
+      const w = Math.pow(coupling, Math.abs(j - diagJ));
+      return w < HARP_COUPLING_CUTOFF ? 0 : value * w;
+    });
+  });
+}
+
+// sparsity is ignored -- the off-diagonal structure is deterministic
+function harpRouters(n1, n2) {
+  const fmSign = Math.random() < 0.5 ? -1 : 1;
+  const coupling = uniform(...HARP_COUPLING);
+  return {
+    // each modulator only modulates its own string
+    tensionRouter: harpRouter(n2, n1, fmSign * uniform(...HARP_FM_DEPTH), 0),
+    forceRouter1: harpRouter(n1, n1, uniform(0.7, 1.4), coupling),
+    forceRouter2: harpRouter(n2, n1, uniform(0.7, 1.4), coupling),
+  };
+}
+
 // --- Randomization strategies --------------------------------------------
 // A strategy supplies two independent generators:
-//   generateLayerParams(n, isModulatorLayer) -> per-node param array for one
-//     layer (called once for layer 1, once for layer 2)
+//   generateLayers(n1, n2) -> { layer1, layer2 } per-node param arrays
+//     (generated together, so a strategy can relate the two layers, as
+//     harp does)
 //   generateRouters(n1, n2, sparsity) -> { tensionRouter, forceRouter1, forceRouter2 }
+// plus `usesSparsity`: whether the sparsity slider means anything for it.
 // Keeping these separate (rather than one monolithic "generate everything"
 // call) is what lets the sparsity slider re-roll just the routing matrices
 // (regenerateRouters) under whichever strategy is active, without disturbing
 // the currently-generated node params.
+// adapts an independent per-layer generator to generateLayers
+function perLayer(generate) {
+  return (n1, n2) => ({ layer1: generate(n1, true), layer2: generate(n2, false) });
+}
+
 const STRATEGIES = {
   random: {
     label: 'Fully random',
-    generateLayerParams: randomNodeParams,
+    generateLayers: perLayer(randomNodeParams),
     generateRouters: randomRouters,
+    usesSparsity: true,
   },
   physical: {
     label: 'Physically plausible',
-    generateLayerParams: physicalLayerParams,
+    generateLayers: perLayer(physicalLayerParams),
     generateRouters: physicalRouters,
+    usesSparsity: true,
+  },
+  harp: {
+    label: 'Harp',
+    generateLayers: harpLayers,
+    generateRouters: harpRouters,
+    usesSparsity: false,
   },
 };
+
+// share-link byte for state.strategy (index into this list)
+const STRATEGY_IDS = ['random', 'physical', 'harp'];
 
 let lastParams = null;
 
 function randomizeAll() {
   const strategy = STRATEGIES[state.strategy];
   const params = {
-    layer1: strategy.generateLayerParams(state.n1, true),
-    layer2: strategy.generateLayerParams(state.n2, false),
+    ...strategy.generateLayers(state.n1, state.n2),
     ...strategy.generateRouters(state.n1, state.n2, state.sparsity),
     // randomized instruments always run the web-native model, even if a
     // trained one was loaded before
@@ -441,6 +589,16 @@ function randomizeAll() {
   renderParamsPanel(params);
   randomizeReverb();
   return params;
+}
+
+// The sparsity slider only means something for strategies with
+// off-diagonal routing to thin out (see STRATEGIES' usesSparsity).
+function syncSparsityUI() {
+  const slider = document.getElementById('sparsitySlider');
+  if (!slider) return;
+  const enabled = STRATEGIES[state.strategy].usesSparsity;
+  slider.disabled = !enabled;
+  slider.closest('.row')?.classList.toggle('disabled', !enabled);
 }
 
 // Re-rolls only the routing matrices (keeping current node params) so the
@@ -658,7 +816,7 @@ function encodeShareState() {
   view.setUint8(offset, SHARE_VERSION); offset += 1;
   view.setUint8(offset, n1); offset += 1;
   view.setUint8(offset, n2); offset += 1;
-  view.setUint8(offset, state.strategy === 'physical' ? 1 : 0); offset += 1;
+  view.setUint8(offset, Math.max(0, STRATEGY_IDS.indexOf(state.strategy))); offset += 1;
   view.setUint8(offset, Math.max(0, EXCITATION_MODE_IDS.indexOf(state.excitationMode))); offset += 1;
   const reverbIdx = REVERB_FILES.indexOf(state.reverb.file);
   view.setUint8(offset, reverbIdx >= 0 ? reverbIdx : 255); offset += 1;
@@ -695,7 +853,7 @@ function decodeShareState(bytes) {
   if (version !== 2 && version !== 3) throw new Error(`unsupported share link version ${version}`);
   const n1 = view.getUint8(offset); offset += 1;
   const n2 = view.getUint8(offset); offset += 1;
-  const strategy = view.getUint8(offset) === 1 ? 'physical' : 'random'; offset += 1;
+  const strategy = STRATEGY_IDS[view.getUint8(offset)] || 'random'; offset += 1;
   const excitationMode = EXCITATION_MODE_IDS[view.getUint8(offset)] || 'sustained'; offset += 1;
   const reverbFileIdx = view.getUint8(offset); offset += 1;
   const sparsity = dequantizeU8(view.getUint8(offset), 0, 0.95); offset += 1;
@@ -1671,8 +1829,10 @@ async function wireControls() {
     setTimeout(() => { shareBtn.textContent = 'Share'; }, 1500);
   });
 
+  syncSparsityUI();
   strategySelect.addEventListener('change', () => {
     state.strategy = strategySelect.value;
+    syncSparsityUI();
     randomizeAll();
   });
 
