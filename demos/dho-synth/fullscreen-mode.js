@@ -20,7 +20,7 @@
 // messages or computes weights for anything other than this module's own
 // visual feedback.
 //
-// A loaded ES module (consistent with ar-mode.js/mic-input.js's lazy-import
+// A loaded ES module (consistent with ar-mode.js's lazy-import
 // pattern), though it only uses plain Canvas 2D + Pointer Events internally.
 
 const DEG = Math.PI / 180;

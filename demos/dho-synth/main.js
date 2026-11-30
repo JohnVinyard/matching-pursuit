@@ -14,9 +14,6 @@ const state = {
   excitationMode: 'sustained',
   pulseRate: 100,
   reverb: { file: null, mix: 0, loading: false },
-  // read live by mic-input.js each frame -- live-adjustable via micGainSlider
-  // (wireMicInput()) whether or not mic input is currently active
-  micGain: 3,
   // meta control over skewedDampLambda's sampling range (see
   // effectiveDampLambdaRange below) -- only affects future randomization,
   // not whatever's currently playing. 0 = DAMP_LAMBDA_RANGE/DAMP_SKEW's own
@@ -1270,7 +1267,6 @@ function buildPlanes() {
   window.DHOSynth = {
     planes: { energyPlane, dampingPlane, tensionModPlane },
     state,
-    ensureAudio,
     startAudio,
     strikeAt,
     currentEngineType,
@@ -1596,43 +1592,9 @@ function wireMotionMode() {
   });
 }
 
-// Mic input (mic-input.js) is a separate module, loaded lazily via dynamic
-// import only when actually enabled, following the same pattern as AR mode.
-// Unlike AR mode it's not a full-screen takeover: it's a toggle that hands
-// the *energy* plane over to a live microphone's spectrogram (random-
-// projected down to n1 dimensions, see mic-input.js) while the damping and
-// tension-mod planes keep working exactly as before, via the normal 2D UI.
-function wireMicInput() {
-  const toggleBtn = document.getElementById('micInputBtn');
-  const gainSlider = document.getElementById('micGainSlider');
-  const gainLabel = document.getElementById('micGainLabel');
-  let micModule = null;
-  let active = false;
-
-  gainLabel.textContent = state.micGain.toFixed(1);
-  gainSlider.value = state.micGain;
-  gainSlider.addEventListener('input', () => {
-    state.micGain = parseFloat(gainSlider.value);
-    gainLabel.textContent = state.micGain.toFixed(1);
-  });
-
-  toggleBtn.addEventListener('click', async () => {
-    micModule = micModule || await import('./mic-input.js');
-    if (active) {
-      micModule.stopMicInput();
-      toggleBtn.textContent = 'Enable Mic Input';
-    } else {
-      await micModule.startMicInput();
-      toggleBtn.textContent = 'Disable Mic Input';
-    }
-    active = !active;
-  });
-}
-
 async function wireControls() {
   wireTabs();
   wireARMode();
-  wireMicInput();
   wireFullscreenMode();
   wireMotionMode();
 
