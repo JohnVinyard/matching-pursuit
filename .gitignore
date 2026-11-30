@@ -113,3 +113,5 @@ parallel.html
 *.sqlite-wal
 *.sqlite-shm
 dicts.npz
+encoded
+*.eqx

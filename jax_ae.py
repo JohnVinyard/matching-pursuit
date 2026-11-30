@@ -2448,37 +2448,11 @@ def make_compute_loss(args):
     return compute_loss
 
 
-def build_parser(training: bool = True) -> argparse.ArgumentParser:
+def add_generator_arguments(parser: argparse.ArgumentParser):
     """
-    The model and training flags.  `training=False` (as `gain_sweep.py`
-    uses) leaves out `--mode`, so only the model's flags need matching.
+    The event generator's flags (read by `build_generator`), shared with
+    other scripts that reuse these generators, e.g. `jax_refine.py`.
     """
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    if training:
-        parser.add_argument('--mode', choices=['train', 'overfit'], required=True)
-    parser.add_argument('--batch-size', type=int, default=2, help='ignored in overfit mode')
-    parser.add_argument('--n-samples', type=int, default=2 ** 17)
-    parser.add_argument('--samplerate', type=int, default=22050)
-    parser.add_argument('--window', type=int, default=2048, help='spectrogram window size')
-    parser.add_argument('--hop', type=int, default=256, help='spectrogram hop size')
-    parser.add_argument('--spectrogram-exponent', type=float, default=1.,
-                        help='1: magnitude spectrogram (default, as in iterativedecomposition.py); 2: power')
-    parser.add_argument('--channels', type=int, default=128, help='encoder channels')
-    parser.add_argument('--encoder', choices=['conv', 'attention'], default='conv',
-                        help="'conv': the anti-causal dilated conv stack; 'attention': a transformer with "
-                             "scale-aware (self-conditioned AdaLN) norms and QK-norm attention, see "
-                             "jax_scale_attention.py")
-    parser.add_argument('--attention-layers', type=int, default=6, help="'attention' encoder only")
-    parser.add_argument('--attention-heads', type=int, default=4,
-                        help="'attention' encoder only; --channels / heads must be even")
-    parser.add_argument('--attention-mask', choices=['anticausal', 'full'], default='anticausal',
-                        help="'attention' encoder only: 'anticausal' (each frame sees itself and what "
-                             "follows, like the conv encoder) or 'full'")
-    parser.add_argument('--attention-levels', choices=['relative', 'absolute'], default='relative',
-                        help="'attention' encoder only: 'relative' keeps the encoder's features invariant "
-                             "to gain (only the magnitude head sees absolute level); 'absolute' also embeds "
-                             "each frame's absolute level into the features")
-    parser.add_argument('--pe-freqs', type=int, default=16, help='positional encoding frequencies')
     parser.add_argument('--parallel-integrator', choices=['sample_rate', 'control_rate'], default='sample_rate',
                         help="--generator parallel only: 'sample_rate': each node is a resonator run per sample, "
                              "driven by a learned per-node mix of impulses, noise and a bowed sawtooth (at a "
@@ -2560,6 +2534,40 @@ def build_parser(training: bool = True) -> argparse.ArgumentParser:
     parser.add_argument('--rooms-path', type=str, default=None,
                         help="'resonance', 'parallel', 'multires' and 'multires-full' only: a directory of .wav impulse responses; defaults to "
                              "IMPULSE_RESPONSE_PATH from .env")
+
+
+def build_parser(training: bool = True) -> argparse.ArgumentParser:
+    """
+    The model and training flags.  `training=False` (as `gain_sweep.py`
+    uses) leaves out `--mode`, so only the model's flags need matching.
+    """
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    if training:
+        parser.add_argument('--mode', choices=['train', 'overfit'], required=True)
+    parser.add_argument('--batch-size', type=int, default=2, help='ignored in overfit mode')
+    parser.add_argument('--n-samples', type=int, default=2 ** 17)
+    parser.add_argument('--samplerate', type=int, default=22050)
+    parser.add_argument('--window', type=int, default=2048, help='spectrogram window size')
+    parser.add_argument('--hop', type=int, default=256, help='spectrogram hop size')
+    parser.add_argument('--spectrogram-exponent', type=float, default=1.,
+                        help='1: magnitude spectrogram (default, as in iterativedecomposition.py); 2: power')
+    parser.add_argument('--channels', type=int, default=128, help='encoder channels')
+    parser.add_argument('--encoder', choices=['conv', 'attention'], default='conv',
+                        help="'conv': the anti-causal dilated conv stack; 'attention': a transformer with "
+                             "scale-aware (self-conditioned AdaLN) norms and QK-norm attention, see "
+                             "jax_scale_attention.py")
+    parser.add_argument('--attention-layers', type=int, default=6, help="'attention' encoder only")
+    parser.add_argument('--attention-heads', type=int, default=4,
+                        help="'attention' encoder only; --channels / heads must be even")
+    parser.add_argument('--attention-mask', choices=['anticausal', 'full'], default='anticausal',
+                        help="'attention' encoder only: 'anticausal' (each frame sees itself and what "
+                             "follows, like the conv encoder) or 'full'")
+    parser.add_argument('--attention-levels', choices=['relative', 'absolute'], default='relative',
+                        help="'attention' encoder only: 'relative' keeps the encoder's features invariant "
+                             "to gain (only the magnitude head sees absolute level); 'absolute' also embeds "
+                             "each frame's absolute level into the features")
+    parser.add_argument('--pe-freqs', type=int, default=16, help='positional encoding frequencies')
+    add_generator_arguments(parser)
     parser.add_argument('--min-magnitude', type=float, default=0.01,
                         help="smallest event magnitude (L2 norm); the magnitude head's lower bound")
     parser.add_argument('--max-magnitude', type=float, default=50.,
@@ -2663,8 +2671,13 @@ def validate_args(args):
         raise ValueError('need 0 < --min-magnitude < --max-magnitude')
 
 
-def build_model(args, model_key, generator_key) -> EventAutoencoder:
-
+def build_generator(args, generator_key) -> eqx.Module:
+    """
+    The event generator chosen by `--generator` (see
+    `add_generator_arguments`), mapping an `--event-dim` event vector (and
+    a random key, and its `prepare()` context) to samples.  `args` also
+    needs `n_samples` and `samplerate`.
+    """
     if args.generator in ('resonance', 'parallel', 'multires', 'multires-full', 'siren', 'nerf'):
         from config.dotenv import Config
         # multires events are half the segment long, and so are its rooms
@@ -2737,7 +2750,11 @@ def build_model(args, model_key, generator_key) -> EventAutoencoder:
             atom_size=args.atom_size,
             n_active_atoms=args.n_active_atoms,
             key=generator_key)
+    return generator
 
+
+def build_model(args, model_key, generator_key) -> EventAutoencoder:
+    generator = build_generator(args, generator_key)
     return EventAutoencoder(
         n_samples=args.n_samples,
         window=args.window,

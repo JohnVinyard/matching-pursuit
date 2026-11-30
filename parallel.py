@@ -122,7 +122,7 @@ DAMP_MOD_SCALE = 0.001
 #                     pooled via the same latents/latents_attn heads.
 # 'conv' and 'transformer' are otherwise drop-in replacements for each
 # other and for 'unet'.
-ENCODER_ARCH = 'transformer'
+ENCODER_ARCH = 'conv'
 
 TRANSFORMER_N_LAYERS = 6
 TRANSFORMER_N_HEADS = 4
@@ -171,7 +171,7 @@ MAX_NORM_BEFORE_LOSS = False
 # entropy_deficit), which pushes the target/recon spectrogram residual
 # toward unstructured, uniform noise, regardless of its scale -- ported
 # from jax_ae.py's --information-coeff. 0 disables it entirely.
-INFORMATION_COEFF = 1
+INFORMATION_COEFF = 0
 
 FILTER_SIZE = 256
 
@@ -2088,15 +2088,15 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         loss, _ = pointcloud_loss_for(a.shape[-1])(a, b)
         return loss
 
-    # base_loss = spiking.compute_multiband_loss(a, b, hard=True)
+    # base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.01
 
-    a = flattened_multiband_spectrogram(
-        a, {'xs': (64, 16)}, smallest_band_size=512)
-    b = flattened_multiband_spectrogram(
-        b, {'xs': (64, 16)}, smallest_band_size=512)
+    # a = flattened_multiband_spectrogram(
+    #     a, {'xs': (64, 16)}, smallest_band_size=512)
+    # b = flattened_multiband_spectrogram(
+    #     b, {'xs': (64, 16)}, smallest_band_size=512)
 
-    # a = stft(a, 2048, 256, pad=False)
-    # b = stft(b, 2048, 256, pad=False)
+    a = stft(a, 2048, 256, pad=False)
+    b = stft(b, 2048, 256, pad=False)
 
     base_loss = torch.abs(a - b).sum()
     return base_loss

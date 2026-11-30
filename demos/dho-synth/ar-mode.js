@@ -1,58 +1,98 @@
-// AR hand-tracking mode: hand motion -> strike events.
+// AR hand-tracking mode. Two hands, two jobs:
 //
-// Modeled on web-components' convinstrument.ts. Every webcam frame, all
-// tracked hand landmarks (up to 2 hands x 21 points x 3 coords) are packed
-// into one flat vector. The frame-to-frame delta of that vector is a
-// "hand velocity". When its L2 norm crosses a threshold (and is below a
-// sanity maximum, which rejects tracking glitches), an event fires:
+// TRIGGER HAND (modeled on web-components' convinstrument.ts): its 21
+// landmarks are packed into one flat vector each frame. When the L2 norm of
+// the frame-to-frame delta crosses a threshold (and is below a sanity max,
+// which rejects tracking glitches), a strike fires:
+//   - the delta's *direction* goes through a fixed random matrix onto the
+//     n1 layer-1 nodes, rectified (relu) -- the strike's spatial pattern;
+//   - the delta's *norm* (x gain) sets how hard it is.
+// A refractory period after each strike suppresses near-duplicate events.
 //
-//   - the delta's *direction* is projected through a fixed random matrix
-//     onto the n1 layer-1 nodes and rectified (relu), giving the strike's
-//     spatial pattern -- so different gestures hit different nodes;
-//   - the delta's *norm* sets how hard it is (scaled by a gain), so faster
-//     motion strikes harder.
+// MOD HAND: continuously drives either damping or tension-mod (toggled), on
+// both layers. Each finger gets an "openness" in [0, 1] -- 0 when curled
+// into a loose fist, 1 when fully extended -- and a fixed random
+// non-negative pattern over all n1 + n2 nodes. The output is the
+// openness-weighted sum of those patterns, so a fist applies nothing, and
+// opening particular fingers fades in their particular node patterns.
 //
-// After an event, a refractory period suppresses further events, so one
-// gesture doesn't fire a burst of near-identical strikes.
-//
-// Only touches the energy/strike path; damping and tension-mod keep
-// working through the normal 2D UI. Reaches the synth only through
-// window.DHOSynth (set up in main.js's buildPlanes()).
+// The 2D UI is hidden behind the overlay while this runs; on exit (or when
+// the mod hand leaves the frame) the modulation is zeroed. Reaches the synth
+// only through window.DHOSynth (set up in main.js's buildPlanes()).
 
 import { FilesetResolver, HandLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/+esm';
 
-const LANDMARKS_PER_HAND = 21;
-const HAND_SLOTS = 2;
-const SLOT_DIM = LANDMARKS_PER_HAND * 3;
-const VEC_DIM = HAND_SLOTS * SLOT_DIM;
+const LANDMARKS = 21;
+const VEC_DIM = LANDMARKS * 3;
 
-// Live-tunable via the overlay's sliders. Module-level so values survive
+// MediaPipe landmark indices.
+const WRIST = 0;
+const MIDDLE_MCP = 9;
+// [tip, reference] per finger. Openness is ||tip - reference|| / palm size,
+// palm size = ||wrist - middle MCP||. Fingers measure from the wrist; the
+// thumb measures from the index MCP (the thumb tip sits near the wrist
+// distance-wise even when extended, but it's far from the index knuckle).
+const FINGERS = [
+  { name: 'thumb', tip: 4, ref: 5, closed: 0.55, open: 1.0 },
+  { name: 'index', tip: 8, ref: WRIST, closed: 1.1, open: 1.85 },
+  { name: 'middle', tip: 12, ref: WRIST, closed: 1.1, open: 1.9 },
+  { name: 'ring', tip: 16, ref: WRIST, closed: 1.05, open: 1.8 },
+  { name: 'pinky', tip: 20, ref: WRIST, closed: 1.0, open: 1.6 },
+];
+
+// Live-tunable via the overlay's controls. Module-level so values survive
 // leaving and re-entering AR mode within a page session.
 const config = {
-  threshold: 0.1, // min ||delta|| to fire an event
+  threshold: 0.1, // min ||delta|| to fire a strike
   maxNorm: 1.0, // ||delta|| above this is treated as a tracking glitch
-  refractoryMs: 150, // dead time after an event
+  refractoryMs: 150, // dead time after a strike
   gain: 8, // peak strike weight = ||delta|| * gain
+  modGain: 1.6, // peak mod weight with the hand fully open (UI planes peak at 1.6)
+  modSmoothing: 0.5, // EMA factor on finger openness, 0 = none
+  modTarget: 'dampen', // 'dampen' | 'tensionmod' (worklet message types)
+  triggerHand: 'Right', // MediaPipe handedness label of the trigger hand
 };
 
-const SLOT_COLORS = ['#3f8a7d', '#d6a53f'];
+const TRIGGER_COLOR = '#3f8a7d';
+const MOD_COLOR = '#d6a53f';
 const FLASH_COLOR = '#c3693f';
 const FLASH_MS = 120;
 
+function gaussian() {
+  const u = 1 - Math.random();
+  const v = Math.random();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+
 // Gaussian random (n x d) projection matrix.
 function randomProjection(n, d) {
-  const rows = [];
-  for (let i = 0; i < n; i++) {
-    const row = new Float32Array(d);
-    for (let j = 0; j < d; j++) {
-      // Box-Muller
-      const u = 1 - Math.random();
-      const v = Math.random();
-      row[j] = Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
-    }
-    rows.push(row);
+  return Array.from({ length: n }, () => Float32Array.from({ length: d }, gaussian));
+}
+
+// One non-negative random pattern over n nodes per finger, scaled so that
+// all five fingers fully open peak at exactly 1.
+function fingerPatterns(n) {
+  const patterns = FINGERS.map(() => Float32Array.from({ length: n }, () => Math.max(0, gaussian())));
+  let peak = 0;
+  for (let j = 0; j < n; j++) {
+    let s = 0;
+    for (const p of patterns) s += p[j];
+    peak = Math.max(peak, s);
   }
-  return rows;
+  for (const p of patterns) for (let j = 0; j < n; j++) p[j] /= peak || 1;
+  return patterns;
+}
+
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+
+// Per-finger openness in [0, 1]. Uses world landmarks (metric, isotropic),
+// so the ratios don't depend on the video's aspect ratio or hand distance.
+function fingerOpenness(world) {
+  const palm = dist(world[WRIST], world[MIDDLE_MCP]) || 1e-6;
+  return FINGERS.map((f) => {
+    const ratio = dist(world[f.tip], world[f.ref]) / palm;
+    return Math.min(1, Math.max(0, (ratio - f.closed) / (f.open - f.closed)));
+  });
 }
 
 let handLandmarkerPromise = null;
@@ -67,7 +107,7 @@ function getHandLandmarker() {
           modelAssetPath:
             'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
         },
-        numHands: HAND_SLOTS,
+        numHands: 2,
         runningMode: 'VIDEO',
       });
     })();
@@ -75,23 +115,44 @@ function getHandLandmarker() {
   return handLandmarkerPromise;
 }
 
-// Assigns each detected hand a stable slot (by handedness), so the two
-// hands don't swap halves of the vector -- which would read as a huge
-// spurious delta -- when MediaPipe reorders its detections.
-function assignSlots(detections) {
-  const slots = new Array(HAND_SLOTS).fill(null);
+// Splits detections into { trigger, mod }, each { landmarks, world } or
+// null, by handedness. If both hands get the same label (MediaPipe does
+// this occasionally), the first is the trigger hand.
+function assignRoles(detections) {
+  const roles = { trigger: null, mod: null };
   const leftovers = [];
   for (let i = 0; i < detections.landmarks.length; i++) {
+    const hand = { landmarks: detections.landmarks[i], world: detections.worldLandmarks[i] };
     const label = detections.handedness?.[i]?.[0]?.categoryName;
-    const preferred = label === 'Left' ? 0 : label === 'Right' ? 1 : -1;
-    if (preferred >= 0 && slots[preferred] === null) slots[preferred] = detections.landmarks[i];
-    else leftovers.push(detections.landmarks[i]);
+    const role = label === config.triggerHand ? 'trigger' : label ? 'mod' : null;
+    if (role && !roles[role]) roles[role] = hand;
+    else leftovers.push(hand);
   }
-  for (const lms of leftovers) {
-    const free = slots.indexOf(null);
-    if (free >= 0) slots[free] = lms;
+  for (const hand of leftovers) {
+    if (!roles.trigger) roles.trigger = hand;
+    else if (!roles.mod) roles.mod = hand;
   }
-  return slots;
+  return roles;
+}
+
+function makeBars(container, n, className) {
+  container.replaceChildren();
+  const fills = [];
+  for (let j = 0; j < n; j++) {
+    const cell = document.createElement('div');
+    cell.className = className;
+    const fill = document.createElement('div');
+    cell.appendChild(fill);
+    container.appendChild(cell);
+    fills.push(fill);
+  }
+  return fills;
+}
+
+function setBars(fills, values, peak) {
+  for (let j = 0; j < fills.length; j++) {
+    fills[j].style.height = `${Math.min(100, ((values[j] ?? 0) / (peak || 1)) * 100)}%`;
+  }
 }
 
 let session = null;
@@ -112,7 +173,6 @@ export async function startAR(overlayEl) {
   const status = $('#ar-status');
   const meterFill = $('#ar-meter-fill');
   const meter = $('#ar-meter');
-  const eventRow = $('#ar-event');
 
   const teardowns = [];
   let cancelled = false;
@@ -122,13 +182,26 @@ export async function startAR(overlayEl) {
       for (const fn of teardowns.splice(0)) fn();
     },
   };
+  const listen = (el, type, fn) => {
+    el.addEventListener(type, fn);
+    teardowns.push(() => el.removeEventListener(type, fn));
+  };
 
-  // --- config sliders ---------------------------------------------------
+  // trigger-hand / loop state (declared up front: the toggles touch it)
+  let prev = new Float32Array(VEC_DIM);
+  let prevPresent = false;
+  const delta = new Float32Array(VEC_DIM);
+  let lastVideoTime = -1;
+  let lastEventAt = -Infinity;
+  let rafHandle = null;
+
+  // --- sliders ----------------------------------------------------------
   const sliders = [
     ['#ar-threshold', 'threshold', (v) => v.toFixed(3)],
     ['#ar-max', 'maxNorm', (v) => v.toFixed(2)],
     ['#ar-refractory', 'refractoryMs', (v) => `${Math.round(v)} ms`],
     ['#ar-gain', 'gain', (v) => v.toFixed(1)],
+    ['#ar-mod-gain', 'modGain', (v) => v.toFixed(2)],
   ];
   function updateMeterMarks() {
     meter.style.setProperty('--threshold', `${Math.min(100, (config.threshold / config.maxNorm) * 100)}%`);
@@ -138,44 +211,81 @@ export async function startAR(overlayEl) {
     const label = $(`${sel}-label`);
     input.value = config[key];
     label.textContent = fmt(config[key]);
-    const onInput = () => {
+    listen(input, 'input', () => {
       config[key] = parseFloat(input.value);
       label.textContent = fmt(config[key]);
       updateMeterMarks();
-    };
-    input.addEventListener('input', onInput);
-    teardowns.push(() => input.removeEventListener('input', onInput));
+    });
   }
   updateMeterMarks();
 
-  // --- projection + event display ----------------------------------------
-  let n1 = 0;
-  let matrix = null;
-  let eventCells = [];
-  function rebuildProjection() {
-    n1 = bridge.state.n1;
-    matrix = randomProjection(n1, VEC_DIM);
-    eventRow.replaceChildren();
-    eventCells = [];
-    for (let j = 0; j < n1; j++) {
-      const cell = document.createElement('div');
-      cell.className = 'ar-event-cell';
-      cell.appendChild(document.createElement('div'));
-      eventRow.appendChild(cell);
-      eventCells.push(cell.firstChild);
-    }
+  // --- modulation output ------------------------------------------------
+  function sendMod(type, w1, w2) {
+    const node = bridge.getWorkletNode();
+    if (!node) return;
+    node.port.postMessage({ type, layer: 1, weights: w1 });
+    node.port.postMessage({ type, layer: 2, weights: w2 });
   }
-  rebuildProjection();
-  const reshuffle = $('#ar-reshuffle');
-  reshuffle.addEventListener('click', rebuildProjection);
-  teardowns.push(() => reshuffle.removeEventListener('click', rebuildProjection));
+  function zeroMod(type) {
+    sendMod(type, new Array(bridge.state.n1).fill(0), new Array(bridge.state.n2).fill(0));
+  }
+  teardowns.push(() => {
+    zeroMod('dampen');
+    zeroMod('tensionmod');
+  });
 
-  function showEvent(weights) {
-    const peak = Math.max(1e-9, ...weights);
-    for (let j = 0; j < eventCells.length; j++) {
-      eventCells[j].style.height = `${(weights[j] / peak) * 100}%`;
-    }
+  // --- toggles ----------------------------------------------------------
+  const modBtn = $('#ar-mod-target');
+  const swapBtn = $('#ar-swap');
+  const MOD_LABELS = { dampen: 'Damping', tensionmod: 'Tension mod' };
+  function renderToggles() {
+    modBtn.textContent = `Mod hand: ${MOD_LABELS[config.modTarget]}`;
+    swapBtn.textContent = `Trigger hand: ${config.triggerHand}`;
   }
+  function toggleModTarget() {
+    zeroMod(config.modTarget);
+    config.modTarget = config.modTarget === 'dampen' ? 'tensionmod' : 'dampen';
+    renderToggles();
+  }
+  function swapHands() {
+    zeroMod(config.modTarget);
+    config.triggerHand = config.triggerHand === 'Right' ? 'Left' : 'Right';
+    prevPresent = false; // the trigger hand's history now belongs to the other hand
+    openness.fill(0);
+    renderToggles();
+  }
+  listen(modBtn, 'click', toggleModTarget);
+  listen(swapBtn, 'click', swapHands);
+  // keyboard shortcuts, since both hands are busy in front of the camera
+  listen(window, 'keydown', (e) => {
+    if (e.target instanceof HTMLInputElement) return;
+    if (e.key === 'm' || e.key === 'M') toggleModTarget();
+    else if (e.key === 's' || e.key === 'S') swapHands();
+  });
+  renderToggles();
+
+  // --- projections + displays -------------------------------------------
+  let n1 = 0;
+  let n2 = 0;
+  let matrix = null;
+  let patterns = null;
+  let eventBars = [];
+  let modBars1 = [];
+  let modBars2 = [];
+  const fingerBars = makeBars($('#ar-fingers'), FINGERS.length, 'ar-bar');
+  const openness = new Array(FINGERS.length).fill(0);
+
+  function rebuildProjections() {
+    n1 = bridge.state.n1;
+    n2 = bridge.state.n2;
+    matrix = randomProjection(n1, VEC_DIM);
+    patterns = fingerPatterns(n1 + n2);
+    eventBars = makeBars($('#ar-event'), n1, 'ar-bar');
+    modBars1 = makeBars($('#ar-mod1'), n1, 'ar-bar mod');
+    modBars2 = makeBars($('#ar-mod2'), n2, 'ar-bar mod');
+  }
+  rebuildProjections();
+  listen($('#ar-reshuffle'), 'click', rebuildProjections);
 
   function trigger(delta, norm) {
     const weights = new Array(n1);
@@ -192,8 +302,31 @@ export async function startAR(overlayEl) {
     for (let j = 0; j < n1; j++) weights[j] *= scale;
 
     bridge.getWorkletNode()?.port.postMessage({ type: 'strike', weights });
-    showEvent(weights);
+    setBars(eventBars, weights, Math.max(...weights));
     return true;
+  }
+
+  function modulate(hand) {
+    if (hand) {
+      const target = fingerOpenness(hand.world);
+      const a = config.modSmoothing;
+      for (let i = 0; i < openness.length; i++) openness[i] = a * openness[i] + (1 - a) * target[i];
+    } else {
+      openness.fill(0);
+    }
+    const weights = new Array(n1 + n2).fill(0);
+    for (let i = 0; i < FINGERS.length; i++) {
+      const f = openness[i] * config.modGain;
+      if (f === 0) continue;
+      const p = patterns[i];
+      for (let j = 0; j < weights.length; j++) weights[j] += f * p[j];
+    }
+    const w1 = weights.slice(0, n1);
+    const w2 = weights.slice(n1);
+    sendMod(config.modTarget, w1, w2);
+    setBars(fingerBars, openness, 1);
+    setBars(modBars1, w1, config.modGain);
+    setBars(modBars2, w2, config.modGain);
   }
 
   // --- audio, camera, tracker -------------------------------------------
@@ -220,8 +353,7 @@ export async function startAR(overlayEl) {
     canvas.width = overlayEl.clientWidth * dpr;
     canvas.height = overlayEl.clientHeight * dpr;
   }
-  window.addEventListener('resize', resize);
-  teardowns.push(() => window.removeEventListener('resize', resize));
+  listen(window, 'resize', resize);
   resize();
 
   // Maps normalized image coords to canvas pixels, matching the video's
@@ -237,75 +369,68 @@ export async function startAR(overlayEl) {
     return [W - (lm.x * vw * s + offX), lm.y * vh * s + offY];
   }
 
+  function drawHand(lms, color, radius) {
+    ctx.fillStyle = color;
+    for (const lm of lms) {
+      const [x, y] = toCanvas(lm);
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+  }
+
   // --- main loop ----------------------------------------------------------
-  let prev = new Float32Array(VEC_DIM);
-  let prevPresent = new Array(HAND_SLOTS).fill(false);
-  const delta = new Float32Array(VEC_DIM);
-  let lastVideoTime = -1;
-  let lastEventAt = -Infinity;
-  let rafHandle = null;
 
   function frame() {
     rafHandle = requestAnimationFrame(frame);
-    if (bridge.state.n1 !== n1) rebuildProjection();
+    if (bridge.state.n1 !== n1 || bridge.state.n2 !== n2) rebuildProjections();
     if (video.currentTime === lastVideoTime) return;
     lastVideoTime = video.currentTime;
 
     const now = performance.now();
-    const detections = handLandmarker.detectForVideo(video, now);
-    const slots = assignSlots(detections);
+    const roles = assignRoles(handLandmarker.detectForVideo(video, now));
 
-    const cur = new Float32Array(VEC_DIM);
-    const present = slots.map((s) => s !== null);
-    delta.fill(0);
-    let sq = 0;
-    for (let h = 0; h < HAND_SLOTS; h++) {
-      const lms = slots[h];
-      if (!lms) continue;
-      const base = h * SLOT_DIM;
-      for (let i = 0; i < LANDMARKS_PER_HAND; i++) {
-        const o = base + i * 3;
-        cur[o] = lms[i].x;
-        cur[o + 1] = lms[i].y;
-        cur[o + 2] = lms[i].z;
+    // trigger hand
+    let norm = 0;
+    if (roles.trigger) {
+      const lms = roles.trigger.landmarks;
+      const cur = new Float32Array(VEC_DIM);
+      for (let i = 0; i < LANDMARKS; i++) {
+        cur[i * 3] = lms[i].x;
+        cur[i * 3 + 1] = lms[i].y;
+        cur[i * 3 + 2] = lms[i].z;
       }
-      // A hand that just appeared has no previous position; leave its
-      // part of the delta at zero rather than reading entry as motion.
-      if (!prevPresent[h]) continue;
-      for (let k = base; k < base + SLOT_DIM; k++) {
-        delta[k] = cur[k] - prev[k];
-        sq += delta[k] * delta[k];
+      // a hand that just appeared has no previous position; don't read
+      // its entry into the frame as motion
+      if (prevPresent) {
+        let sq = 0;
+        for (let k = 0; k < VEC_DIM; k++) {
+          delta[k] = cur[k] - prev[k];
+          sq += delta[k] * delta[k];
+        }
+        norm = Math.sqrt(sq);
       }
+      prev = cur;
     }
-    const norm = Math.sqrt(sq);
-    prev = cur;
-    prevPresent = present;
+    prevPresent = roles.trigger !== null;
 
-    let fired = false;
-    const refractory = now - lastEventAt < config.refractoryMs;
-    if (!refractory && norm > config.threshold && norm < config.maxNorm) {
-      fired = trigger(delta, norm);
-      if (fired) lastEventAt = now;
+    if (now - lastEventAt >= config.refractoryMs && norm > config.threshold && norm < config.maxNorm) {
+      if (trigger(delta, norm)) lastEventAt = now;
     }
-
     meterFill.style.width = `${Math.min(100, (norm / config.maxNorm) * 100)}%`;
     meterFill.classList.toggle('refractory', now - lastEventAt < config.refractoryMs);
 
+    // mod hand
+    modulate(roles.mod);
+
     // landmarks
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const flashing = now - lastEventAt < FLASH_MS;
     const r = 4 * (window.devicePixelRatio || 1);
-    for (let h = 0; h < HAND_SLOTS; h++) {
-      const lms = slots[h];
-      if (!lms) continue;
-      ctx.fillStyle = flashing ? FLASH_COLOR : SLOT_COLORS[h];
-      for (const lm of lms) {
-        const [x, y] = toCanvas(lm);
-        ctx.beginPath();
-        ctx.arc(x, y, flashing ? r * 1.6 : r, 0, 2 * Math.PI);
-        ctx.fill();
-      }
+    if (roles.trigger) {
+      const flashing = now - lastEventAt < FLASH_MS;
+      drawHand(roles.trigger.landmarks, flashing ? FLASH_COLOR : TRIGGER_COLOR, flashing ? r * 1.6 : r);
     }
+    if (roles.mod) drawHand(roles.mod.landmarks, MOD_COLOR, r);
   }
 
   frame();
