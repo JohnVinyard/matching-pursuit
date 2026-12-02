@@ -207,6 +207,25 @@ CLAMP_OMEGA_TO_NYQUIST = True
 # a clamp, just zeroes omega's gradient below it.  20 Hz is below anything
 # audible as pitch, so it shouldn't change how working nodes sound.
 MIN_OMEGA_HZ = 20.
+
+# overflow guard for tension (and the bow's tension): every `10 ** t` goes
+# through soft_ceiling first, which caps the exponent smoothly at
+# TENSION_CEILING_MARGIN decades above the tension whose frequency is
+# Nyquist (see tension_ceiling).  compute_omega already caps frequency at
+# Nyquist (and sawtooth_excitation the bow's), so anything over Nyquist
+# sounds the same -- a margin of 3 decades also keeps tension >> the x ** 2
+# term in compute_omega (x <= 1 / (2 * 1e-5), the mass floor), so the forward
+# pass is unchanged wherever it wasn't already overflowing, while
+# float32's 10 ** 38.5 stays out of reach: without it, layer-to-layer FM
+# (tension *= 10 ** routed previous-layer output) overflows once a layer's
+# output_gain drifts to ~40, which NaNs the backward pass while the loss
+# still looks fine.  SHARPNESS: how quickly the cap takes over -- the exponent
+# is lowered by log(1 + e ** (-SHARPNESS * decades below the ceiling)) /
+# SHARPNESS: ~1e-11 decades 3 below (exactly 0 in float32 for tensions in
+# TENSION_EXPONENT_RANGE), ~0.09 at the ceiling; above it, the gradient fades
+# by e ** -SHARPNESS per decade
+TENSION_CEILING_MARGIN = 3.
+TENSION_CEILING_SHARPNESS = 8.
 MIN_OMEGA_SAMPLERATE = 22050
 
 # where the oscillators' excitation is integrated (--integrator):
@@ -309,6 +328,42 @@ def damping_nonlinearity(x: torch.Tensor) -> torch.Tensor:
 
 def compute_tension(t: torch.Tensor) -> torch.Tensor:
     return 10**t
+
+
+def synthetic_dt(n_samples: int) -> float:
+    """
+    the synthetic time step per sample: every model's `time` buffer is
+    torch.linspace(0, 10, n_samples)
+    """
+    return 10 / (n_samples - 1)
+
+
+def tension_ceiling(dt: float, nyquist_fraction: float = 0.95) -> float:
+    """
+    the soft_ceiling for log10 tension: TENSION_CEILING_MARGIN decades above
+    the tension whose omega (sqrt(tension), radians per synthetic time unit)
+    is nyquist_fraction of Nyquist (pi / dt) -- 0.95 for nodes, as
+    compute_omega; 1.0 for the bow, as sawtooth_excitation
+    """
+    return 2 * math.log10(nyquist_fraction * math.pi / dt) + TENSION_CEILING_MARGIN
+
+
+def ceiling_overshoot(x: torch.Tensor, ceiling: float, sharpness: float = TENSION_CEILING_SHARPNESS) -> torch.Tensor:
+    """
+    softplus(sharpness * (x - ceiling)) / sharpness: ~0 well below the
+    ceiling (underflowing to exactly 0 relative to x), ~x - ceiling above
+    """
+    return F.softplus(x - ceiling, beta=sharpness)
+
+
+def soft_ceiling(x: torch.Tensor, ceiling: float, sharpness: float = TENSION_CEILING_SHARPNESS) -> torch.Tensor:
+    """
+    a smooth min(x, ceiling): x well below (exactly, in floating point --
+    unlike the equivalent ceiling - softplus(ceiling - x), which rounds x),
+    -> ceiling above, with a gradient that fades (as sigmoid(sharpness *
+    (ceiling - x))) rather than vanishing outright
+    """
+    return x - ceiling_overshoot(x, ceiling, sharpness)
 
 
 @dataclass
@@ -799,8 +854,11 @@ class InstrumentHyperNetwork(nn.Module):
             n_filter_taps: int = N_FILTER_TAPS,
             tension_dict_size: int = 1024,
             tension_exponent_range: Tuple[float, float] = TENSION_EXPONENT_RANGE,
-            tension_dict_seed: int = 0):
+            tension_dict_seed: int = 0,
+            max_log10_tension: float = None):
         super().__init__()
+        # see soft_ceiling/tension_ceiling; None, no ceiling
+        self.max_log10_tension = max_log10_tension
         self.latent_dim = latent_dim
         self.n_nodes = n_nodes
         self.router_size = self.n_nodes ** 2
@@ -880,6 +938,8 @@ class InstrumentHyperNetwork(nn.Module):
             t = compute_tension_from_dictionary(t_logits, self.tension_dictionary)
         else:
             t_raw = self.to_tension(latent).view(batch, self.n_nodes, 1)
+            if self.max_log10_tension is not None:
+                t_raw = soft_ceiling(t_raw, self.max_log10_tension)
             t = compute_tension(t_raw)
 
         m_raw = self.to_masses(latent).view(batch, self.n_nodes, 1)
@@ -1012,7 +1072,8 @@ class InstrumentAutoencoder(nn.Module):
                 # distinct seed per layer, so each layer's dictionary is an
                 # independent draw rather than every layer sharing identical
                 # atoms
-                tension_dict_seed=tension_dict_seed + i)
+                tension_dict_seed=tension_dict_seed + i,
+                max_log10_tension=tension_ceiling(synthetic_dt(n_samples)))
             for i in range(n_layers)
         ])
 
@@ -1102,7 +1163,11 @@ class InstrumentAutoencoder(nn.Module):
         tension, (batch, 1, 1)
         """
         mix = resolve_excitation_mix(torch.softmax(self.excitation_mix(latents), dim=-1)[:, None, :])
-        bow_tension = compute_tension(self.to_bow_tension(latents))[:, None, :]
+        bow_t = self.to_bow_tension(latents)
+        # before the ceiling, so it shows how far past it the head has drifted
+        record_diagnostic('log10_bow_tension', bow_t)
+        bow_t = soft_ceiling(bow_t, tension_ceiling(synthetic_dt(self.n_samples), nyquist_fraction=1.))
+        bow_tension = compute_tension(bow_t)[:, None, :]
         return mix, bow_tension
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1311,13 +1376,13 @@ class InstrumentAutoencoder(nn.Module):
 # (anything computed with grad enabled; the no-grad synthesis of known
 # synthetic examples isn't recorded), reset by TrainingGuard every step.
 # Each is a running max over layers/calls within the step, kept as a tensor
-# so recording doesn't force a GPU sync.  float32 overflows past 10 ** 38.5,
-# which `10 ** t` reaches at t ~ 38.5: see log10_tension, fm_exponent,
-# log10_bow_tension.  Lower-is-worse quantities are recorded negated
-# (see FORWARD_DIAGNOSTIC_NEGATED).
+# so recording doesn't force a GPU sync.  log10_tension and
+# log10_bow_tension are recorded before soft_ceiling, so they show how far
+# past the ceiling (where gradients fade) the heads have drifted.
+# Lower-is-worse quantities are recorded negated (see
+# FORWARD_DIAGNOSTIC_NEGATED).
 FORWARD_DIAGNOSTICS: dict = {}
 FORWARD_DIAGNOSTIC_NEGATED = {'mass_min'}
-FLOAT32_LOG10_MAX = 38.5
 
 
 def record_diagnostic(name: str, x: torch.Tensor, reference: torch.Tensor = None):
@@ -1381,14 +1446,12 @@ def execute_parallel_layer(
     # energy = torch.stack([energy, noisy_energy], dim=-1)
     # energy = torch.einsum('bctm,bcm->bct', energy, instrument.noise_mix)
 
-    # instrument.tension is already real-space (a softmax combination of the
-    # fixed tension_dictionary atoms, see InstrumentHyperNetwork) -- no
-    # `10 ** t` here. Modifiers still accumulate in log-space as before (an
+    # instrument.tension is real-space. Modifiers accumulate in log-space (an
     # additive shift in log-space is a scale-invariant, proportional effect
-    # in real space regardless of the base tension's magnitude), and get
-    # applied as a single multiplicative `compute_tension(...)` factor. This
-    # confines the live exponential to the small, already-bounded modifier
-    # terms instead of the full wide-range base tension value.
+    # in real space regardless of the base tension's magnitude), added to
+    # the base's log10, and the total is capped by soft_ceiling *before*
+    # it's exponentiated, so the result can't overflow however large the
+    # (unbounded) layer-to-layer FM gets -- see TENSION_CEILING_MARGIN
     tension = instrument.tension
     log_modifier = None
 
@@ -1401,18 +1464,20 @@ def execute_parallel_layer(
         tm = interpolate_last_axis(tension_mod, desired_size=hyper.n_samples)
         log_modifier = tm if log_modifier is None else log_modifier + tm
 
-    if log_modifier is not None:
-        # recorded from the logs, so it's still a finite, readable number
-        # even once 10 ** (the sum) has overflowed to inf
-        record_diagnostic('fm_exponent', log_modifier.abs(), reference=tension)
-        record_diagnostic(
-            'log10_tension', torch.log10(tension).amax(dim=-1, keepdim=True) + log_modifier.amax(dim=-1, keepdim=True),
-            reference=tension)
-    else:
+    if log_modifier is None:
+        # the base alone is already under the ceiling (InstrumentHyperNetwork)
         record_diagnostic('log10_tension', torch.log10(tension), reference=tension)
-
-    if log_modifier is not None:
-        tension = tension * compute_tension(log_modifier)
+    else:
+        record_diagnostic('fm_exponent', log_modifier.abs(), reference=tension)
+        log_tension = torch.log10(tension) + log_modifier
+        # before the ceiling, so it shows how far past it things have drifted
+        record_diagnostic('log10_tension', log_tension, reference=tension)
+        # == 10 ** soft_ceiling(log_tension), but written as a correction to
+        # the modifier's exponent, so the base tension is used as-is rather
+        # than round-tripped through log10 (float32 rounding there is a ~1e-6
+        # detune: inaudible, but it drifts the phase over a few seconds)
+        overshoot = ceiling_overshoot(log_tension, tension_ceiling(synthetic_dt(hyper.n_samples)))
+        tension = tension * compute_tension(log_modifier - overshoot)
 
     if INTEGRATOR == 'sample_rate':
         x = sample_rate_oscillator(
@@ -1625,7 +1690,6 @@ def sample_rate_oscillator(
         # synthetic time unit, uncapped by mass), to cycles per sample.
         # sawtooth_excitation integrates phase (in float64) and caps the
         # rate at Nyquist; passing sample_rate=1 means "per sample"
-        record_diagnostic('log10_bow_tension', torch.log10(bow_tension))
         bow_cycles = torch.sqrt(bow_tension) * dt / (2 * math.pi)
         bow_cycles = bow_cycles.expand(*forces.shape[:2], 1)
         bow = sawtooth_excitation(forces, bow_cycles, sample_rate=1, n=n) * (math.sqrt(3) * sustain_scale)
@@ -2544,15 +2608,19 @@ def grad_diagnostics(model: nn.Module) -> dict:
     return dict(grad_norm=stats[0], grad_max=stats[1], grad_top=names[int(stats[2])])
 
 
-def format_diagnostics(d: dict) -> str:
+def format_diagnostics(d: dict, n_samples: int = None) -> str:
     """
-    one line; flags (!) anything within 5 decades of float32 overflow,
-    or a mass within 10x of compute_mass's 1e-5 floor
+    one line; flags (!) a log10 tension past its soft ceiling (see
+    tension_ceiling, which needs n_samples; ~12.2 at 2 ** 17) -- where its
+    gradient fades -- an FM exponent over 5 decades, or a mass within 10x of
+    compute_mass's 1e-5 floor
     """
+    ceiling = math.inf if n_samples is None else tension_ceiling(synthetic_dt(n_samples))
     parts = []
     for k, v in d.items():
         if isinstance(v, float):
-            warn = (k in ('log10_tension', 'fm_exponent', 'log10_bow_tension') and v > FLOAT32_LOG10_MAX - 5) \
+            warn = (k in ('log10_tension', 'log10_bow_tension') and v > ceiling) \
+                or (k == 'fm_exponent' and v > 5) \
                 or (k == 'mass_min' and v < 1e-4)
             parts.append(f'{k}={v:.4g}{"!" if warn else ""}')
         else:
@@ -2616,6 +2684,10 @@ class TrainingGuard:
         self.last_diagnostics = None
         read_forward_diagnostics()  # drop anything recorded before training
 
+    def format_diagnostics(self, diagnostics: dict = None) -> str:
+        return format_diagnostics(
+            self.diagnostics if diagnostics is None else diagnostics, getattr(self.model, 'n_samples', None))
+
     def resume(self, path: str) -> int:
         state = torch.load(path, map_location=device, weights_only=False)
         self.model.load_state_dict(state['model'])
@@ -2671,7 +2743,7 @@ class TrainingGuard:
             f'Warning: NaN/Inf gradients at step {self.step} '
             f'({self.consecutive_bad} in a row, {self.total_bad} total), skipping. '
             f'{len(bad)} params affected; losses: {loss_values}\n'
-            f'  {format_diagnostics(self.diagnostics)}')
+            f'  {self.format_diagnostics()}')
 
         if self.consecutive_bad == 1 and self.n_dumps < MAX_NAN_DUMPS:
             self.dump(inputs, loss_values, bad)
@@ -2848,7 +2920,7 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_
             'info', out['info_loss'].item(),
             'real_norm', avg_norm(batch).item(),
             'recon_norm', avg_norm(recon).item(),
-            format_diagnostics(guard.diagnostics))
+            guard.format_diagnostics())
 
 
 def self_supervised(
@@ -2939,7 +3011,7 @@ def self_supervised(
             'recon_norm', avg_norm(recon).item(),
             'synth_norm', avg_norm(synthetic_audio).item(),
             'synth_recon_norm', avg_norm(synth_recon).item(),
-            format_diagnostics(guard.diagnostics))
+            guard.format_diagnostics())
 
 
 def self_supervised_only(
@@ -3005,7 +3077,7 @@ def self_supervised_only(
             'synth_info', synth['synth_info_loss'].item(),
             'synth_norm', avg_norm(synthetic_audio).item(),
             'synth_recon_norm', avg_norm(synth_recon).item(),
-            format_diagnostics(guard.diagnostics))
+            guard.format_diagnostics())
 
 
 def overfit_autoencoder(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int):

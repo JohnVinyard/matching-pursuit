@@ -231,9 +231,9 @@ def replay(args):
     print(f'  last good losses:       {state["last_good_loss"]}')
     print(f'  {len(state["bad_grads"])} params had NaN/Inf grads')
     if state.get('diagnostics'):
-        print(f'  diagnostics at the bad step: {parallel.format_diagnostics(state["diagnostics"])}')
+        print(f'  diagnostics at the bad step: {parallel.format_diagnostics(state["diagnostics"], state["model_kwargs"]["n_samples"])}')
     if state.get('last_good_diagnostics'):
-        print(f'  last good diagnostics:       {parallel.format_diagnostics(state["last_good_diagnostics"])}')
+        print(f'  last good diagnostics:       {parallel.format_diagnostics(state["last_good_diagnostics"], state["model_kwargs"]["n_samples"])}')
     for name, stats in state['audio_stats'].items():
         for j, s in enumerate(stats):
             print(f'  {name}[{j}]: absmax={s["absmax"]:.3g} max={s["max"]:.3g} rms={s["rms"]:.3g} '

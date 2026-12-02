@@ -115,3 +115,4 @@ parallel.html
 dicts.npz
 encoded
 *.eqx
+checkpoints
