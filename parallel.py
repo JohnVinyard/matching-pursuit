@@ -1307,6 +1307,40 @@ class InstrumentAutoencoder(nn.Module):
         return mixed
 
 
+# "warning signs" for overflow, recorded on the model's own forward passes
+# (anything computed with grad enabled; the no-grad synthesis of known
+# synthetic examples isn't recorded), reset by TrainingGuard every step.
+# Each is a running max over layers/calls within the step, kept as a tensor
+# so recording doesn't force a GPU sync.  float32 overflows past 10 ** 38.5,
+# which `10 ** t` reaches at t ~ 38.5: see log10_tension, fm_exponent,
+# log10_bow_tension.  Lower-is-worse quantities are recorded negated
+# (see FORWARD_DIAGNOSTIC_NEGATED).
+FORWARD_DIAGNOSTICS: dict = {}
+FORWARD_DIAGNOSTIC_NEGATED = {'mass_min'}
+FLOAT32_LOG10_MAX = 38.5
+
+
+def record_diagnostic(name: str, x: torch.Tensor, reference: torch.Tensor = None):
+    """
+    keep the running max of x (or of -x, for FORWARD_DIAGNOSTIC_NEGATED names);
+    a no-op unless `reference` (default: x) is part of a graph being trained
+    """
+    reference = x if reference is None else reference
+    if not (torch.is_grad_enabled() and reference.requires_grad):
+        return
+    v = x.detach().float().max() if name not in FORWARD_DIAGNOSTIC_NEGATED else (-x.detach().float()).max()
+    prev = FORWARD_DIAGNOSTICS.get(name)
+    FORWARD_DIAGNOSTICS[name] = v if prev is None else torch.maximum(prev, v)
+
+
+def read_forward_diagnostics() -> dict:
+    """FORWARD_DIAGNOSTICS as floats (un-negated), then cleared"""
+    out = {k: (-v.item() if k in FORWARD_DIAGNOSTIC_NEGATED else v.item())
+           for k, v in FORWARD_DIAGNOSTICS.items()}
+    FORWARD_DIAGNOSTICS.clear()
+    return out
+
+
 def execute_parallel_layer(
         hyper: HyperParameters,
         static: StaticTensors,
@@ -1333,6 +1367,8 @@ def execute_parallel_layer(
     # damp = interpolate_last_axis(damp, desired_size=hyper.n_samples)
 
     mass = instrument.mass * hyper.mass_coeff   
+    record_diagnostic('mass_min', mass)
+    record_diagnostic('damping_max', d)
 
     if INTEGRATOR == 'control_rate':
         energy = sequential(forces / mass, d)
@@ -1364,6 +1400,16 @@ def execute_parallel_layer(
     if tension_mod is not None:
         tm = interpolate_last_axis(tension_mod, desired_size=hyper.n_samples)
         log_modifier = tm if log_modifier is None else log_modifier + tm
+
+    if log_modifier is not None:
+        # recorded from the logs, so it's still a finite, readable number
+        # even once 10 ** (the sum) has overflowed to inf
+        record_diagnostic('fm_exponent', log_modifier.abs(), reference=tension)
+        record_diagnostic(
+            'log10_tension', torch.log10(tension).amax(dim=-1, keepdim=True) + log_modifier.amax(dim=-1, keepdim=True),
+            reference=tension)
+    else:
+        record_diagnostic('log10_tension', torch.log10(tension), reference=tension)
 
     if log_modifier is not None:
         tension = tension * compute_tension(log_modifier)
@@ -1579,6 +1625,7 @@ def sample_rate_oscillator(
         # synthetic time unit, uncapped by mass), to cycles per sample.
         # sawtooth_excitation integrates phase (in float64) and caps the
         # rate at Nyquist; passing sample_rate=1 means "per sample"
+        record_diagnostic('log10_bow_tension', torch.log10(bow_tension))
         bow_cycles = torch.sqrt(bow_tension) * dt / (2 * math.pi)
         bow_cycles = bow_cycles.expand(*forces.shape[:2], 1)
         bow = sawtooth_excitation(forces, bow_cycles, sample_rate=1, n=n) * (math.sqrt(3) * sustain_scale)
@@ -2439,7 +2486,6 @@ MAX_NAN_DUMPS = 5
 # parameters can't change while every step is skipped, so a long streak
 # means the *model*, not one batch, has gone bad -- resume from a checkpoint
 MAX_CONSECUTIVE_BAD_STEPS = 100
-GRAD_CLIP_VALUE = 0.5
 
 
 def audio_stats(x: torch.Tensor) -> List[dict]:
@@ -2480,6 +2526,40 @@ def nonfinite_grads(model: nn.Module) -> dict:
     return bad
 
 
+def grad_diagnostics(model: nn.Module) -> dict:
+    """
+    over the finite gradient entries: the global L2 norm, the largest |g|,
+    and which parameter has the largest gradient norm.  One GPU sync.
+    """
+    names, norms, maxes = [], [], []
+    for name, p in model.named_parameters():
+        if p.grad is None:
+            continue
+        g = torch.nan_to_num(p.grad.detach().float(), nan=0., posinf=0., neginf=0.)
+        names.append(name)
+        norms.append(torch.linalg.vector_norm(g))
+        maxes.append(g.abs().max())
+    norms = torch.stack(norms)
+    stats = torch.stack([torch.linalg.vector_norm(norms), torch.stack(maxes).max(), norms.argmax().float()]).tolist()
+    return dict(grad_norm=stats[0], grad_max=stats[1], grad_top=names[int(stats[2])])
+
+
+def format_diagnostics(d: dict) -> str:
+    """
+    one line; flags (!) anything within 5 decades of float32 overflow,
+    or a mass within 10x of compute_mass's 1e-5 floor
+    """
+    parts = []
+    for k, v in d.items():
+        if isinstance(v, float):
+            warn = (k in ('log10_tension', 'fm_exponent', 'log10_bow_tension') and v > FLOAT32_LOG10_MAX - 5) \
+                or (k == 'mass_min' and v < 1e-4)
+            parts.append(f'{k}={v:.4g}{"!" if warn else ""}')
+        else:
+            parts.append(f'{k}={v}')
+    return ' '.join(parts)
+
+
 def param_health(model: nn.Module, top: int = 8) -> List[Tuple[str, float, bool]]:
     """the parameters with the largest magnitude, and whether all are finite"""
     rows = [
@@ -2510,7 +2590,9 @@ def run_config() -> dict:
 class TrainingGuard:
     """
     Wraps the optimizer step of a training loop:
-      - finite gradients: clip, step, and checkpoint every CHECKPOINT_EVERY steps
+      - every step: gradient stats (grad_diagnostics) and the forward pass's
+        overflow warning signs (FORWARD_DIAGNOSTICS), in self.diagnostics
+      - finite gradients: step (unclipped), and checkpoint every CHECKPOINT_EVERY steps
       - non-finite gradients: skip the step, and on the first bad step of a
         streak, dump everything needed to replay it, and print a summary
       - MAX_CONSECUTIVE_BAD_STEPS in a row: stop, pointing at the last checkpoint
@@ -2530,6 +2612,9 @@ class TrainingGuard:
         self.n_dumps = 0
         self.last_checkpoint = None
         self.last_loss = None
+        self.diagnostics = {}
+        self.last_diagnostics = None
+        read_forward_diagnostics()  # drop anything recorded before training
 
     def resume(self, path: str) -> int:
         state = torch.load(path, map_location=device, weights_only=False)
@@ -2567,13 +2652,14 @@ class TrainingGuard:
         named loss terms (tensors). Returns whether the step was taken.
         """
         bad = nonfinite_grads(self.model)
+        self.diagnostics = {**grad_diagnostics(self.model), **read_forward_diagnostics()}
 
         if not bad:
-            torch.nn.utils.clip_grad_value_(self.model.parameters(), GRAD_CLIP_VALUE)
             self.optim.step()
             self.step += 1
             self.consecutive_bad = 0
             self.last_loss = {k: float(v.detach()) if isinstance(v, torch.Tensor) else float(v) for k, v in losses.items()}
+            self.last_diagnostics = self.diagnostics
             if self.step % CHECKPOINT_EVERY == 0:
                 self.checkpoint()
             return True
@@ -2584,7 +2670,8 @@ class TrainingGuard:
         print(
             f'Warning: NaN/Inf gradients at step {self.step} '
             f'({self.consecutive_bad} in a row, {self.total_bad} total), skipping. '
-            f'{len(bad)} params affected; losses: {loss_values}')
+            f'{len(bad)} params affected; losses: {loss_values}\n'
+            f'  {format_diagnostics(self.diagnostics)}')
 
         if self.consecutive_bad == 1 and self.n_dumps < MAX_NAN_DUMPS:
             self.dump(inputs, loss_values, bad)
@@ -2605,8 +2692,10 @@ class TrainingGuard:
             inputs=_to_cpu(inputs),
             losses=loss_values,
             bad_grads=bad,
+            diagnostics=self.diagnostics,
             audio_stats=stats,
-            last_good_loss=self.last_loss)
+            last_good_loss=self.last_loss,
+            last_good_diagnostics=self.last_diagnostics)
         self.n_dumps += 1
 
         print(f'  dumped to {path}')
@@ -2758,7 +2847,8 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_
             guard.step, loss.item(), out['sparsity'].item(),
             'info', out['info_loss'].item(),
             'real_norm', avg_norm(batch).item(),
-            'recon_norm', avg_norm(recon).item())
+            'recon_norm', avg_norm(recon).item(),
+            format_diagnostics(guard.diagnostics))
 
 
 def self_supervised(
@@ -2848,7 +2938,8 @@ def self_supervised(
             'real_norm', avg_norm(batch).item(),
             'recon_norm', avg_norm(recon).item(),
             'synth_norm', avg_norm(synthetic_audio).item(),
-            'synth_recon_norm', avg_norm(synth_recon).item())
+            'synth_recon_norm', avg_norm(synth_recon).item(),
+            format_diagnostics(guard.diagnostics))
 
 
 def self_supervised_only(
@@ -2913,7 +3004,8 @@ def self_supervised_only(
             'param', param_loss.item(),
             'synth_info', synth['synth_info_loss'].item(),
             'synth_norm', avg_norm(synthetic_audio).item(),
-            'synth_recon_norm', avg_norm(synth_recon).item())
+            'synth_recon_norm', avg_norm(synth_recon).item(),
+            format_diagnostics(guard.diagnostics))
 
 
 def overfit_autoencoder(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int):
