@@ -150,7 +150,7 @@ def batch_stream(
             batch[i, :] = data[start: end]
 
         if normalize:
-            batch = batch / (np.abs(batch.max(axis=-1, keepdims=True)) + 1e-12)
+            batch = batch / (np.abs(batch).max(axis=-1, keepdims=True) + 1e-12)
 
         if return_indices:
             yield batch, indices

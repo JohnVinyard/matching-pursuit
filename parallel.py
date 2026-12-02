@@ -1,5 +1,8 @@
 import base64
+import glob
 import math
+import os
+import time
 import struct
 from builtins import enumerate
 from dataclasses import dataclass
@@ -2088,7 +2091,8 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         loss, _ = pointcloud_loss_for(a.shape[-1])(a, b)
         return loss
 
-    # base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.01
+    # base_loss = spiking.compute_multiband_loss(a, b, hard=True)
+    base_loss = 0
 
     # a = flattened_multiband_spectrogram(
     #     a, {'xs': (64, 16)}, smallest_band_size=512)
@@ -2098,7 +2102,7 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     a = stft(a, 2048, 256, pad=False)
     b = stft(b, 2048, 256, pad=False)
 
-    base_loss = torch.abs(a - b).sum()
+    base_loss = base_loss + torch.abs(a - b).sum()
     return base_loss
 
 
@@ -2292,6 +2296,26 @@ def synthesize_known_signal(
     return mixed
 
 
+def normalize_synthetic(
+        audio: torch.Tensor, wet_dry_mix: torch.Tensor,
+        epsilon: float = 1e-8) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Peak-normalizes synthetic examples, per batch item, to match the real
+    AudioIterator batches (normalize=True, i.e. max_norm'd).  Random known
+    params put raw synthetic peaks anywhere from ~1e-3 to ~0.3, so without
+    this the model has to output a level ~10-60 dB lower for synthetic
+    examples than for real ones.
+
+    synthesize_known_signal's output is linear in wet_dry_mix (the last
+    stage, both with and without reverb), so the same 1/peak factor is
+    folded into the known wet_dry_mix: the known params still reproduce the
+    normalized audio exactly, and instrument_param_loss stays consistent.
+    """
+    peak = torch.amax(torch.abs(audio), dim=(1, 2))
+    scale = 1 / (peak + epsilon)
+    return audio * scale[:, None, None], wet_dry_mix * scale[:, None]
+
+
 def instrument_param_loss(
         known_cs: torch.Tensor, est_cs: torch.Tensor,
         known_tension_mod: torch.Tensor, est_tension_mod: torch.Tensor,
@@ -2398,21 +2422,295 @@ def instrument_param_loss(
     return loss
 
 
-def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int):
-    control_rate = 512
-    samplerate = 22050
-    base_resonance = BASE_RESONANCE
+# --- checkpointing and NaN/Inf-gradient forensics, shared by the training loops ---
 
-    analysis_model = InstrumentAutoencoder(
+# a numbered checkpoint (model + optimizer + step) every this many *taken*
+# steps, keeping the most recent CHECKPOINT_KEEP of them, plus latest.pt
+CHECKPOINT_EVERY = 1000
+CHECKPOINT_KEEP = 5
+CHECKPOINT_ROOT = 'checkpoints/parallel'
+# on a non-finite gradient, everything needed to replay that exact step
+# (the inputs, the model/optimizer state that produced it, the loss terms)
+# is written here; replay with diagnose_parallel_nan.py replay <path>
+NAN_DUMP_ROOT = 'nan_dumps/parallel'
+# dump the first bad step of each streak, up to this many dumps per run
+MAX_NAN_DUMPS = 5
+# give up (rather than skip forever) after this many bad steps in a row; the
+# parameters can't change while every step is skipped, so a long streak
+# means the *model*, not one batch, has gone bad -- resume from a checkpoint
+MAX_CONSECUTIVE_BAD_STEPS = 100
+GRAD_CLIP_VALUE = 0.5
+
+
+def audio_stats(x: torch.Tensor) -> List[dict]:
+    """
+    per batch item stats for a (batch, 1, n_samples) clip, chosen to test
+    the "near-silence normalized into a roar" hypothesis
+    """
+    x = x.detach().float().reshape(x.shape[0], -1)
+    out = []
+    for item in x:
+        absmax = item.abs().max()
+        rms_ = item.pow(2).mean().sqrt()
+        out.append(dict(
+            finite=bool(torch.isfinite(item).all()),
+            absmax=absmax.item(),
+            max=item.max().item(),
+            min=item.min().item(),
+            rms=rms_.item(),
+            dc=item.mean().item(),
+            # 1.0 for any clip peak-normalized by |x|; >> 1 means it was
+            # normalized by something smaller than its true peak
+            crest_db=(20 * torch.log10(absmax / (rms_ + 1e-20) + 1e-20)).item(),
+            frac_zero=(item == 0).float().mean().item(),
+        ))
+    return out
+
+
+def nonfinite_grads(model: nn.Module) -> dict:
+    """{param name: (n_nan, n_inf, numel)} for each param with a bad gradient"""
+    bad = {}
+    for name, p in model.named_parameters():
+        if p.grad is None:
+            continue
+        n_nan = torch.isnan(p.grad).sum().item()
+        n_inf = torch.isinf(p.grad).sum().item()
+        if n_nan or n_inf:
+            bad[name] = (n_nan, n_inf, p.grad.numel())
+    return bad
+
+
+def param_health(model: nn.Module, top: int = 8) -> List[Tuple[str, float, bool]]:
+    """the parameters with the largest magnitude, and whether all are finite"""
+    rows = [
+        (name, p.detach().abs().max().item(), bool(torch.isfinite(p).all()))
+        for name, p in model.named_parameters()]
+    rows.sort(key=lambda r: (r[2], -r[1]))
+    return rows[:top]
+
+
+def _to_cpu(x):
+    if isinstance(x, torch.Tensor):
+        return x.detach().cpu()
+    if isinstance(x, (list, tuple)):
+        return type(x)(_to_cpu(v) for v in x)
+    if isinstance(x, dict):
+        return {k: _to_cpu(v) for k, v in x.items()}
+    if hasattr(x, '__dataclass_fields__'):
+        return type(x)(**{k: _to_cpu(getattr(x, k)) for k in x.__dataclass_fields__})
+    return x
+
+
+def run_config() -> dict:
+    """the module-level switches a replay needs to rebuild the same model/loss"""
+    return {k: v for k, v in globals().items()
+            if k.isupper() and isinstance(v, (bool, int, float, str, tuple, type(None)))}
+
+
+class TrainingGuard:
+    """
+    Wraps the optimizer step of a training loop:
+      - finite gradients: clip, step, and checkpoint every CHECKPOINT_EVERY steps
+      - non-finite gradients: skip the step, and on the first bad step of a
+        streak, dump everything needed to replay it, and print a summary
+      - MAX_CONSECUTIVE_BAD_STEPS in a row: stop, pointing at the last checkpoint
+    """
+
+    def __init__(self, mode: str, model: nn.Module, optim: Optimizer, model_kwargs: dict):
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        self.mode = mode
+        self.model = model
+        self.optim = optim
+        self.model_kwargs = model_kwargs
+        self.checkpoint_dir = os.path.join(CHECKPOINT_ROOT, mode, stamp)
+        self.dump_dir = os.path.join(NAN_DUMP_ROOT, mode, stamp)
+        self.step = 0
+        self.consecutive_bad = 0
+        self.total_bad = 0
+        self.n_dumps = 0
+        self.last_checkpoint = None
+        self.last_loss = None
+
+    def resume(self, path: str) -> int:
+        state = torch.load(path, map_location=device, weights_only=False)
+        self.model.load_state_dict(state['model'])
+        self.optim.load_state_dict(state['optim'])
+        self.step = state['step']
+        self.last_checkpoint = path
+        print(f'resumed from {path} at step {self.step}')
+        return self.step
+
+    def _save(self, path: str, **extra):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        torch.save(dict(
+            step=self.step,
+            mode=self.mode,
+            model=_to_cpu(self.model.state_dict()),
+            optim=self.optim.state_dict(),
+            model_kwargs=self.model_kwargs,
+            config=run_config(),
+            **extra), path)
+
+    def checkpoint(self):
+        path = os.path.join(self.checkpoint_dir, f'step{self.step:08d}.pt')
+        self._save(path, last_loss=self.last_loss)
+        self._save(os.path.join(self.checkpoint_dir, 'latest.pt'), last_loss=self.last_loss)
+        for old in sorted(glob.glob(os.path.join(self.checkpoint_dir, 'step*.pt')))[:-CHECKPOINT_KEEP]:
+            os.remove(old)
+        self.last_checkpoint = path
+        print(f'checkpoint: {path}')
+
+    def __call__(self, inputs: dict, losses: dict) -> bool:
+        """
+        call after loss.backward(), in place of the clip/optim.step(). inputs:
+        every tensor the step was computed from (for a replay); losses: the
+        named loss terms (tensors). Returns whether the step was taken.
+        """
+        bad = nonfinite_grads(self.model)
+
+        if not bad:
+            torch.nn.utils.clip_grad_value_(self.model.parameters(), GRAD_CLIP_VALUE)
+            self.optim.step()
+            self.step += 1
+            self.consecutive_bad = 0
+            self.last_loss = {k: float(v.detach()) if isinstance(v, torch.Tensor) else float(v) for k, v in losses.items()}
+            if self.step % CHECKPOINT_EVERY == 0:
+                self.checkpoint()
+            return True
+
+        self.consecutive_bad += 1
+        self.total_bad += 1
+        loss_values = {k: float(v.detach()) if isinstance(v, torch.Tensor) else float(v) for k, v in losses.items()}
+        print(
+            f'Warning: NaN/Inf gradients at step {self.step} '
+            f'({self.consecutive_bad} in a row, {self.total_bad} total), skipping. '
+            f'{len(bad)} params affected; losses: {loss_values}')
+
+        if self.consecutive_bad == 1 and self.n_dumps < MAX_NAN_DUMPS:
+            self.dump(inputs, loss_values, bad)
+
+        if self.consecutive_bad >= MAX_CONSECUTIVE_BAD_STEPS:
+            raise SystemExit(
+                f'{self.consecutive_bad} consecutive NaN/Inf-gradient steps: the parameters '
+                f'have stopped changing, so this will not recover on its own. '
+                f'Last checkpoint: {self.last_checkpoint}; dumps in {self.dump_dir}')
+        return False
+
+    def dump(self, inputs: dict, loss_values: dict, bad: dict):
+        path = os.path.join(self.dump_dir, f'step{self.step:08d}.pt')
+        stats = {k: audio_stats(v) for k, v in inputs.items()
+                 if isinstance(v, torch.Tensor) and v.dim() == 3 and v.shape[1] == 1}
+        self._save(
+            path,
+            inputs=_to_cpu(inputs),
+            losses=loss_values,
+            bad_grads=bad,
+            audio_stats=stats,
+            last_good_loss=self.last_loss)
+        self.n_dumps += 1
+
+        print(f'  dumped to {path}')
+        for name, items in stats.items():
+            for j, s in enumerate(items):
+                print(f'  {name}[{j}]: ' + ', '.join(
+                    f'{k}={v:.3g}' if isinstance(v, float) else f'{k}={v}' for k, v in s.items()))
+        worst = sorted(bad.items(), key=lambda kv: -(kv[1][0] + kv[1][1]))[:8]
+        for name, (n_nan, n_inf, n) in worst:
+            print(f'  grad {name}: {n_nan} nan, {n_inf} inf of {n}')
+        for name, mx, finite in param_health(self.model, top=4):
+            print(f'  param {name}: max |p| = {mx:.3g}{"" if finite else " (NON-FINITE)"}')
+
+
+def make_model_kwargs(n_samples: int, n_nodes: int, n_layers: int, n_to_keep: int) -> dict:
+    """InstrumentAutoencoder's constructor args, as every training mode builds it"""
+    return dict(
         n_samples=n_samples,
         n_nodes=n_nodes,
-        control_rate=control_rate,
+        control_rate=512,
         n_layers=n_layers,
         channels=CHANNELS,
         filter_size=FILTER_SIZE,
         n_to_keep=n_to_keep,
-        base_resonance=base_resonance,
-        tension_dict_seed=randint(0, int(1e5))).to(device)
+        base_resonance=BASE_RESONANCE,
+        tension_dict_seed=randint(0, int(1e5)))
+
+
+def real_example_loss(model: 'InstrumentAutoencoder', batch: torch.Tensor) -> Tuple[torch.Tensor, dict]:
+    """
+    the reconstruction loss for a real (or any un-labelled) example: train_ae's
+    loss, and self_supervised's real half. Returns (loss, {terms and outputs})
+    """
+    control_signal, recon = model.forward(batch)
+    # if we are "hard" sparsifying, then don't bother with sparsity loss
+    sparsity_coeff = 0 if SPARSIFY else 1
+    info_loss = information_loss(batch, maybe_max_norm(recon))
+    loss = loss_func(batch, maybe_max_norm(recon)) \
+        + (l0_norm(control_signal) * SPARSITY_LOSS_COEFF * sparsity_coeff) \
+        + (info_loss * INFORMATION_COEFF)
+    sparsity = (control_signal > 0).sum() / control_signal.numel()
+    return loss, dict(control_signal=control_signal, recon=recon, info_loss=info_loss, sparsity=sparsity)
+
+
+def make_synthetic_example(model: 'InstrumentAutoencoder', batch_size: int, device) -> dict:
+    """
+    known params/control signals -> known (peak-normalized) audio, for
+    self_supervised and self_supervised_only
+    """
+    hyper = model.hyper_params
+    n_nodes = model.n_nodes
+    known_cs, known_tension_mod, known_damp_mod = random_synthetic_control_signals(
+        batch_size=batch_size, n_nodes=n_nodes, n_frames=model.n_frames, device=device)
+    known_excitation = random_synthetic_excitation(batch_size, device)
+    known_params = [
+        random_synthetic_instrument(
+            batch_size=batch_size, n_nodes=n_nodes, filter_size=model.filter_size,
+            base_resonance=hyper.base_resonance, device=device,
+            excitation=known_excitation)
+        for _ in range(model.n_layers)
+    ]
+    known_rooms = torch.zeros(batch_size, model.verb.n_rooms, device=device).uniform_(0, 1)
+    known_wet_dry = torch.zeros(batch_size, 2, device=device).uniform_(-1, 1)
+
+    synthetic_audio = synthesize_known_signal(
+        hyper=hyper,
+        cs=known_cs, tension_mod=known_tension_mod, damp_mod=known_damp_mod,
+        params_list=known_params, rooms=known_rooms, wet_dry_mix=known_wet_dry,
+        verb=model.verb, device=device)
+    synthetic_audio, known_wet_dry = normalize_synthetic(synthetic_audio, known_wet_dry)
+    return dict(
+        synthetic_audio=synthetic_audio,
+        known_cs=known_cs, known_tension_mod=known_tension_mod, known_damp_mod=known_damp_mod,
+        known_params=known_params, known_rooms=known_rooms, known_wet_dry=known_wet_dry)
+
+
+def synthetic_example_loss(model: 'InstrumentAutoencoder', example: dict) -> Tuple[torch.Tensor, torch.Tensor, dict]:
+    """
+    (reconstruction loss, parameter-recovery loss, {terms and outputs}) for a
+    make_synthetic_example example
+    """
+    synthetic_audio = example['synthetic_audio']
+    _, synth_recon = model.forward(synthetic_audio)
+    synth_info_loss = information_loss(maybe_max_norm(synthetic_audio), maybe_max_norm(synth_recon))
+    synth_recon_loss = loss_func(maybe_max_norm(synthetic_audio), maybe_max_norm(synth_recon)) \
+        + (synth_info_loss * INFORMATION_COEFF)
+
+    est_cs, est_tension_mod, est_damp_mod, est_params, est_rooms, est_wet_dry = \
+        model.estimate_params(synthetic_audio)
+    param_loss = instrument_param_loss(
+        example['known_cs'], est_cs,
+        example['known_tension_mod'], est_tension_mod,
+        example['known_damp_mod'], est_damp_mod,
+        example['known_params'], est_params,
+        example['known_rooms'], est_rooms,
+        example['known_wet_dry'], est_wet_dry)
+    return synth_recon_loss, param_loss, dict(synth_recon=synth_recon, synth_info_loss=synth_info_loss)
+
+
+def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, resume: str = None):
+    samplerate = 22050
+
+    model_kwargs = make_model_kwargs(n_samples, n_nodes, n_layers, n_to_keep)
+    analysis_model = InstrumentAutoencoder(**model_kwargs).to(device)
 
     stream = AudioIterator(
         batch_size=batch_size,
@@ -2438,50 +2736,33 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_
     )
 
     optim = Adam(analysis_model.parameters(), lr=LEARNING_RATE)
+    guard = TrainingGuard('train', analysis_model, optim, model_kwargs)
+    if resume:
+        guard.resume(resume)
 
     for i, batch in enumerate(iter(stream)):
         optim.zero_grad()
         batch = batch.view(-1, 1, n_samples).to(device)
         orig_audio(batch[0, ...])
 
-        control_signal, recon = analysis_model.forward(batch)
-
+        loss, out = real_example_loss(analysis_model, batch)
+        recon = out['recon']
         recon_audio(max_norm(recon[0, ...]))
-        
-        # if we are "hard" sparsifying, then don't bother with sparsity loss
-        sparsity_coeff = 0 if SPARSIFY else 1
-        info_loss = information_loss(batch, maybe_max_norm(recon))
-        loss = loss_func(batch, maybe_max_norm(recon)) \
-            + (l0_norm(control_signal) * SPARSITY_LOSS_COEFF * sparsity_coeff) \
-            + (info_loss * INFORMATION_COEFF)
-
-        sparsity = (control_signal > 0).sum() / control_signal.numel()
 
         loss.backward()
 
-        valid_gradients = all(
-            not (torch.isnan(p.grad).any() or torch.isinf(p.grad).any())
-            for p in analysis_model.parameters() if p.grad is not None
-        )
-
-        if valid_gradients:
-            # torch.nn.utils.clip_grad_norm_(analysis_model.parameters(), 0.1)
-            torch.nn.utils.clip_grad_value_(analysis_model.parameters(), 0.5)
-            optim.step()
-        else:
-            print("Warning: Detected NaN/Inf values in gradients. Skipping step.")
+        if not guard(dict(batch=batch, recon=recon), dict(loss=loss, info=out['info_loss'])):
             continue
 
-        # optim.step()
-
         print(
-            i, loss.item(), sparsity.item(),
-            'info', info_loss.item(),
+            guard.step, loss.item(), out['sparsity'].item(),
+            'info', out['info_loss'].item(),
             'real_norm', avg_norm(batch).item(),
             'recon_norm', avg_norm(recon).item())
 
 
-def self_supervised(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int):
+def self_supervised(
+        batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, resume: str = None):
     """
     Augments train_ae's real-example reconstruction training with synthetic
     examples: known instrument parameters/control signals generate a known
@@ -2492,22 +2773,10 @@ def self_supervised(batch_size: int, n_nodes: int, n_samples: int, n_layers: int
     Real examples are handled identically to train_ae -- this mode doesn't
     change that path at all, it just adds a second kind of example each step.
     """
-    control_rate = 512
     samplerate = 22050
-    base_resonance = BASE_RESONANCE
-    filter_size = FILTER_SIZE
-    n_frames = n_samples // control_rate
 
-    analysis_model = InstrumentAutoencoder(
-        n_samples=n_samples,
-        n_nodes=n_nodes,
-        control_rate=control_rate,
-        n_layers=n_layers,
-        channels=CHANNELS,
-        filter_size=filter_size,
-        n_to_keep=n_to_keep,
-        base_resonance=base_resonance,
-        tension_dict_seed=randint(0, int(1e5))).to(device)
+    model_kwargs = make_model_kwargs(n_samples, n_nodes, n_layers, n_to_keep)
+    analysis_model = InstrumentAutoencoder(**model_kwargs).to(device)
 
     stream = AudioIterator(
         batch_size=batch_size,
@@ -2535,6 +2804,9 @@ def self_supervised(batch_size: int, n_nodes: int, n_samples: int, n_layers: int
     )
 
     optim = Adam(analysis_model.parameters(), lr=LEARNING_RATE)
+    guard = TrainingGuard('self_supervised', analysis_model, optim, model_kwargs)
+    if resume:
+        guard.resume(resume)
 
     for i, batch in enumerate(iter(stream)):
         optim.zero_grad()
@@ -2542,82 +2814,45 @@ def self_supervised(batch_size: int, n_nodes: int, n_samples: int, n_layers: int
         orig_audio(batch[0, ...])
 
         # --- real example: identical to train_ae ---
-        control_signal, recon = analysis_model.forward(batch)
+        real_loss, real = real_example_loss(analysis_model, batch)
+        recon = real['recon']
         recon_audio(max_norm(recon[0, ...]))
 
-        sparsity_coeff = 0 if SPARSIFY else 1
-        real_info_loss = information_loss(batch, maybe_max_norm(recon))
-        real_loss = loss_func(batch, maybe_max_norm(recon)) \
-            + (l0_norm(control_signal) * SPARSITY_LOSS_COEFF * sparsity_coeff) \
-            + (real_info_loss * INFORMATION_COEFF)
-        sparsity = (control_signal > 0).sum() / control_signal.numel()
-
         # --- synthetic example: known params/control signals -> known audio ---
-        known_cs, known_tension_mod, known_damp_mod = random_synthetic_control_signals(
-            batch_size=batch.shape[0], n_nodes=n_nodes, n_frames=n_frames,
-            device=batch.device)
-        known_excitation = random_synthetic_excitation(batch.shape[0], batch.device)
-        known_params = [
-            random_synthetic_instrument(
-                batch_size=batch.shape[0], n_nodes=n_nodes, filter_size=filter_size,
-                base_resonance=base_resonance, device=batch.device,
-                excitation=known_excitation)
-            for _ in range(n_layers)
-        ]
-        known_rooms = torch.zeros(
-            batch.shape[0], analysis_model.verb.n_rooms, device=batch.device).uniform_(0, 1)
-        known_wet_dry = torch.zeros(batch.shape[0], 2, device=batch.device).uniform_(-1, 1)
-
-        synthetic_audio = synthesize_known_signal(
-            hyper=analysis_model.hyper_params,
-            cs=known_cs, tension_mod=known_tension_mod, damp_mod=known_damp_mod,
-            params_list=known_params, rooms=known_rooms, wet_dry_mix=known_wet_dry,
-            verb=analysis_model.verb, device=batch.device)
+        example = make_synthetic_example(analysis_model, batch.shape[0], batch.device)
+        synthetic_audio = example['synthetic_audio']
         synth_audio(synthetic_audio[0, ...])
 
-        synth_control_signal, synth_recon = analysis_model.forward(synthetic_audio)
+        synth_recon_loss, param_loss, synth = synthetic_example_loss(analysis_model, example)
+        synth_recon = synth['synth_recon']
         synth_recon_audio(max_norm(synth_recon[0, ...]))
-        synth_info_loss = information_loss(maybe_max_norm(synthetic_audio), maybe_max_norm(synth_recon))
-        synth_recon_loss = loss_func(maybe_max_norm(synthetic_audio), maybe_max_norm(synth_recon)) \
-            + (synth_info_loss * INFORMATION_COEFF)
-
-        est_cs, est_tension_mod, est_damp_mod, est_params, est_rooms, est_wet_dry = \
-            analysis_model.estimate_params(synthetic_audio)
-        param_loss = instrument_param_loss(
-            known_cs, est_cs, known_tension_mod, est_tension_mod, known_damp_mod, est_damp_mod,
-            known_params, est_params, known_rooms, est_rooms, known_wet_dry, est_wet_dry)
 
         loss = real_loss + synth_recon_loss + param_loss
 
         loss.backward()
 
-        valid_gradients = all(
-            not (torch.isnan(p.grad).any() or torch.isinf(p.grad).any())
-            for p in analysis_model.parameters() if p.grad is not None
-        )
-
-        if valid_gradients:
-            torch.nn.utils.clip_grad_value_(analysis_model.parameters(), 0.5)
-            optim.step()
-        else:
-            print("Warning: Detected NaN/Inf values in gradients. Skipping step.")
+        taken = guard(
+            dict(batch=batch, recon=recon, synth_recon=synth_recon, **example),
+            dict(real=real_loss, synth_recon=synth_recon_loss, param=param_loss))
+        if not taken:
             continue
 
         print(
-            i,
+            guard.step,
             'real', real_loss.item(),
             'synth_recon', synth_recon_loss.item(),
             'param', param_loss.item(),
-            'sparsity', sparsity.item(),
-            'real_info', real_info_loss.item(),
-            'synth_info', synth_info_loss.item(),
+            'sparsity', real['sparsity'].item(),
+            'real_info', real['info_loss'].item(),
+            'synth_info', synth['synth_info_loss'].item(),
             'real_norm', avg_norm(batch).item(),
             'recon_norm', avg_norm(recon).item(),
             'synth_norm', avg_norm(synthetic_audio).item(),
             'synth_recon_norm', avg_norm(synth_recon).item())
 
 
-def self_supervised_only(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int):
+def self_supervised_only(
+        batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, resume: str = None):
     """
     Same synthetic-data task as self_supervised (known params/control
     signals -> known audio -> reconstruction + parameter-recovery loss),
@@ -2626,21 +2861,8 @@ def self_supervised_only(batch_size: int, n_nodes: int, n_samples: int, n_layers
     recover known parameters at all before mixing that signal in with
     real-example reconstruction.
     """
-    control_rate = 512
-    base_resonance = BASE_RESONANCE
-    filter_size = FILTER_SIZE
-    n_frames = n_samples // control_rate
-
-    analysis_model = InstrumentAutoencoder(
-        n_samples=n_samples,
-        n_nodes=n_nodes,
-        control_rate=control_rate,
-        n_layers=n_layers,
-        channels=CHANNELS,
-        filter_size=filter_size,
-        n_to_keep=n_to_keep,
-        base_resonance=base_resonance,
-        tension_dict_seed=randint(0, int(1e5))).to(device)
+    model_kwargs = make_model_kwargs(n_samples, n_nodes, n_layers, n_to_keep)
+    analysis_model = InstrumentAutoencoder(**model_kwargs).to(device)
 
     collection = LmdbCollection(path='parallel_self_supervised_only')
 
@@ -2660,71 +2882,38 @@ def self_supervised_only(batch_size: int, n_nodes: int, n_samples: int, n_layers
     )
 
     optim = Adam(analysis_model.parameters(), lr=LEARNING_RATE)
+    guard = TrainingGuard('self_supervised_only', analysis_model, optim, model_kwargs)
+    if resume:
+        guard.resume(resume)
 
-    i = 0
     while True:
         optim.zero_grad()
 
-        known_cs, known_tension_mod, known_damp_mod = random_synthetic_control_signals(
-            batch_size=batch_size, n_nodes=n_nodes, n_frames=n_frames,
-            device=device)
-        known_excitation = random_synthetic_excitation(batch_size, device)
-        known_params = [
-            random_synthetic_instrument(
-                batch_size=batch_size, n_nodes=n_nodes, filter_size=filter_size,
-                base_resonance=base_resonance, device=device,
-                excitation=known_excitation)
-            for _ in range(n_layers)
-        ]
-        known_rooms = torch.zeros(
-            batch_size, analysis_model.verb.n_rooms, device=device).uniform_(0, 1)
-        known_wet_dry = torch.zeros(batch_size, 2, device=device).uniform_(-1, 1)
-
-        synthetic_audio = synthesize_known_signal(
-            hyper=analysis_model.hyper_params,
-            cs=known_cs, tension_mod=known_tension_mod, damp_mod=known_damp_mod,
-            params_list=known_params, rooms=known_rooms, wet_dry_mix=known_wet_dry,
-            verb=analysis_model.verb, device=device)
+        example = make_synthetic_example(analysis_model, batch_size, device)
+        synthetic_audio = example['synthetic_audio']
         synth_audio(synthetic_audio[0, ...])
 
-        synth_control_signal, synth_recon = analysis_model.forward(synthetic_audio)
+        synth_recon_loss, param_loss, synth = synthetic_example_loss(analysis_model, example)
+        synth_recon = synth['synth_recon']
         synth_recon_audio(max_norm(synth_recon[0, ...]))
-        synth_info_loss = information_loss(maybe_max_norm(synthetic_audio), maybe_max_norm(synth_recon))
-        synth_recon_loss = loss_func(maybe_max_norm(synthetic_audio), maybe_max_norm(synth_recon)) \
-            + (synth_info_loss * INFORMATION_COEFF)
-
-        est_cs, est_tension_mod, est_damp_mod, est_params, est_rooms, est_wet_dry = \
-            analysis_model.estimate_params(synthetic_audio)
-        param_loss = instrument_param_loss(
-            known_cs, est_cs, known_tension_mod, est_tension_mod, known_damp_mod, est_damp_mod,
-            known_params, est_params, known_rooms, est_rooms, known_wet_dry, est_wet_dry)
 
         loss = synth_recon_loss + param_loss
 
         loss.backward()
 
-        valid_gradients = all(
-            not (torch.isnan(p.grad).any() or torch.isinf(p.grad).any())
-            for p in analysis_model.parameters() if p.grad is not None
-        )
-
-        if valid_gradients:
-            torch.nn.utils.clip_grad_value_(analysis_model.parameters(), 0.5)
-            optim.step()
-        else:
-            print("Warning: Detected NaN/Inf values in gradients. Skipping step.")
-            i += 1
+        taken = guard(
+            dict(synth_recon=synth_recon, **example),
+            dict(synth_recon=synth_recon_loss, param=param_loss))
+        if not taken:
             continue
 
         print(
-            i,
+            guard.step,
             'synth_recon', synth_recon_loss.item(),
             'param', param_loss.item(),
-            'synth_info', synth_info_loss.item(),
+            'synth_info', synth['synth_info_loss'].item(),
             'synth_norm', avg_norm(synthetic_audio).item(),
             'synth_recon_norm', avg_norm(synth_recon).item())
-
-        i += 1
 
 
 def overfit_autoencoder(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int):
@@ -3483,6 +3672,11 @@ if __name__ == '__main__':
         '--mp-dict-path', default=None,
         help="--loss pointcloud only: .npz of dictionaries from jax_multiband_mp.py / jax_mp_pointcloud_vae.py")
 
+    parser.add_argument(
+        '--resume', default=None,
+        help='train/self_supervised/self_supervised_only: a checkpoint .pt (see TrainingGuard) to '
+             'restore the model, optimizer and step count from')
+
     args = parser.parse_args()
 
     if args.loss == 'pointcloud' and args.mp_dict_path is None:
@@ -3505,21 +3699,24 @@ if __name__ == '__main__':
             n_nodes=N_NODES,
             n_samples=2 ** 17,
             n_layers=2,
-            n_to_keep=N_TO_KEEP)
+            n_to_keep=N_TO_KEEP,
+            resume=args.resume)
     elif args.mode == 'self_supervised':
         self_supervised(
             batch_size=2,
             n_nodes=N_NODES,
             n_samples=2 ** 17,
             n_layers=2,
-            n_to_keep=N_TO_KEEP)
+            n_to_keep=N_TO_KEEP,
+            resume=args.resume)
     elif args.mode == 'self_supervised_only':
         self_supervised_only(
-            batch_size=2,
+            batch_size=1,
             n_nodes=N_NODES,
             n_samples=2 ** 17,
             n_layers=2,
-            n_to_keep=N_TO_KEEP)
+            n_to_keep=N_TO_KEEP,
+            resume=args.resume)
     elif args.mode == 'overfit':
         overfit_autoencoder(
             n_nodes=N_NODES,
