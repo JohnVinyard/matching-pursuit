@@ -750,15 +750,15 @@ def main():
                         help="'encode' encodes every file under --audio-path into --out-dir with the "
                              "dictionaries in --dict-path; 'decode' renders one --encoded file to a wav")
     parser.add_argument('--batch-size', type=int, default=4, help='ignored in overfit mode')
-    parser.add_argument('--n-samples', type=int, default=2 ** 15)
+    parser.add_argument('--n-samples', type=int, default=2 ** 17)
     parser.add_argument('--samplerate', type=int, default=22050)
-    parser.add_argument('--min-band-size', type=int, default=512,
+    parser.add_argument('--min-band-size', type=int, default=2048,
                         help='size of the lowest band, in samples; bands double up to --n-samples')
     parser.add_argument('--atom-size', type=int, default=64,
                         help='atom length in the lowest band, in samples.  It doubles with each band, '
                              'so every atom spans the same duration')
-    parser.add_argument('--n-atoms', type=int, default=256, help='atoms per band')
-    parser.add_argument('--n-steps', type=int, default=64, help='matching pursuit steps per band')
+    parser.add_argument('--n-atoms', type=int, default=1024, help='atoms per band')
+    parser.add_argument('--n-steps', type=int, default=128, help='matching pursuit steps per band')
     parser.add_argument('--coeff-schedule', choices=list(COEFF_SCHEDULES), default='constant',
                         help='how the number of complex coefficients used by the search grows with '
                              "band index k: 'constant' (base), 'sublinear' (base * sqrt(k + 1)), "
@@ -768,7 +768,7 @@ def main():
                         help="coefficients in the lowest band; defaults to all of the lowest band's bins")
     parser.add_argument('--coeff-growth', type=float, default=2.,
                         help="'exponential' only: growth per band")
-    parser.add_argument('--coeff-sampling', choices=['uniform', 'magnitude', 'topk'], default='topk',
+    parser.add_argument('--coeff-sampling', choices=['uniform', 'magnitude', 'topk'], default='uniform',
                         help="how bins are chosen at each step: 'uniform' at random; 'magnitude' at random, "
                              "in proportion to the residual's magnitude spectrum; 'topk' the largest bins "
                              "of the residual (deterministic)")
@@ -779,7 +779,7 @@ def main():
                         help="statistic used to pick an atom from the coarse grid: 'envelope' is the "
                              "magnitude of the analytic correlation, which is robust to the grid's stride "
                              "aliasing oscillating correlations; 'real' is the usual |correlation|")
-    parser.add_argument('--dict-lr', type=float, default=1.0,
+    parser.add_argument('--dict-lr', type=float, default=0.25,
                         help='1.0 replaces used atoms, as `dictionary_learning_step` does; smaller values '
                              'blend new atoms into old ones')
     parser.add_argument('--dict-path', type=str, default=None,
@@ -868,7 +868,7 @@ def main():
         [orig_audio, recon_audio, residual_audio, atoms_audio, events_logger],
         port=args.port,
         n_workers=1,
-        web_components_version='0.0.101')
+        web_components_version='0.0.102')
 
     key = jax.random.key(args.seed)
     key, *dict_keys = jax.random.split(key, len(bands) + 1)

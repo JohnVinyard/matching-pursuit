@@ -116,3 +116,4 @@ dicts.npz
 encoded
 *.eqx
 checkpoints
+nan_dumps

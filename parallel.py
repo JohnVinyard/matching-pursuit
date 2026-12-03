@@ -41,7 +41,7 @@ from argparse import ArgumentParser
 from matplotlib import pyplot as plt
 
 from util.weight_init import make_initializer
-from modules.mp_pointcloud_loss import MPPointCloudLoss
+from modules.mp_pointcloud_loss import MPPointCloudLoss, MultibandMatchingPursuit
 from sample_rate_dho import impulse_excitation, linear_recurrence, noise_excitation, sawtooth_excitation
 
 Solution = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
@@ -123,9 +123,31 @@ DAMP_MOD_SCALE = 0.001
 #                     (self-conditioned AdaLN) and QK-norm attention (see
 #                     that file's module docstring). Structured like 'conv':
 #                     pooled via the same latents/latents_attn heads.
-# 'conv' and 'transformer' are otherwise drop-in replacements for each
-# other and for 'unet'.
+#   'mp'          -- MPAnalysis: matching pursuit, with the frozen
+#                     dictionaries at MP_DICT_PATH (--mp-dict-path), turns
+#                     the audio into a set of events (a "point cloud"), and
+#                     a transformer over those events produces the per-frame
+#                     feature map; see jax_mp_set_vae.py for the same idea.
+#                     Structured like 'conv': pooled via the same
+#                     latents/latents_attn heads.
+# 'conv', 'transformer' and 'mp' are otherwise drop-in replacements for each
+# other and for 'unet'.  Set by --encoder.
 ENCODER_ARCH = 'conv'
+
+# ENCODER_ARCH 'mp' only (see MPAnalysis)
+MP_ENCODER_N_LAYERS = 4
+MP_ENCODER_N_HEADS = 4
+# each frame (and event) only attends to events starting at or after its
+# own start, as TRANSFORMER_ANTICAUSAL does for frames.  (Matching pursuit's
+# choices are made over the whole clip, so this limits where information
+# flows through the network, not what the events themselves depend on.)
+MP_ENCODER_ANTICAUSAL = True
+# sinusoidal time features, periods of 1 down to 2 ** -(n - 1) clips
+MP_ENCODER_TIME_FREQS = 12
+# initial value of MPAnalysis's (learned) output gain.  Its features end in a
+# LayerNorm (rms 1), ~130x the scale of Analysis's at init (rms ~0.0076), and
+# the heads downstream (and INIT_OPERATING_POINT) were tuned on the latter
+MP_ENCODER_OUTPUT_GAIN = 0.01
 
 TRANSFORMER_N_LAYERS = 6
 TRANSFORMER_N_HEADS = 4
@@ -137,7 +159,7 @@ TRANSFORMER_ANTICAUSAL = True
 # each frame's absolute level, giving up that invariance)
 TRANSFORMER_LEVEL_MODE = 'relative'
 
-# if True (and ENCODER_ARCH is 'conv' or 'transformer', so the latents_attn
+# if True (and ENCODER_ARCH is 'conv', 'transformer' or 'mp', so the latents_attn
 # attention-pooling head is in use), unit_norm the attention-pooling weights
 # (attn) over the time axis before pooling (latents = torch.mean(l * attn,
 # dim=-1)) -- keeps the pooled instrument latent's scale independent of
@@ -794,6 +816,141 @@ class TransformerAnalysis(nn.Module):
         return h.permute(0, 2, 1), torch.clamp(log_level, self.level_lo, self.level_hi)
 
 
+# --- MPAnalysis: matching pursuit events -> transformer -> frames -------
+
+class EventAttentionBlock(nn.Module):
+    """
+    Pre-LN (cross- or self-) attention, then an MLP.  Keys always include a
+    learned "null" token, so a query whose mask hides every event (e.g.
+    the last frames, when anticausal, or a silent clip) still attends to
+    something.
+    """
+
+    def __init__(self, dim: int, n_heads: int):
+        super().__init__()
+        if dim % n_heads != 0:
+            raise ValueError('dim must be divisible by n_heads')
+        self.n_heads = n_heads
+        self.norm_q = nn.LayerNorm(dim)
+        self.norm_kv = nn.LayerNorm(dim)
+        self.null = nn.Parameter(torch.zeros(1, 1, dim))
+        self.to_q = nn.Linear(dim, dim)
+        self.to_kv = nn.Linear(dim, 2 * dim)
+        self.out = nn.Linear(dim, dim)
+        self.norm_mlp = nn.LayerNorm(dim)
+        self.mlp = nn.Sequential(nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim))
+
+    def forward(self, q: torch.Tensor, kv: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """
+        q: (b, n_q, dim), the residual stream; kv: (b, n_kv, dim)
+        mask: (b, n_q, n_kv), True where query i may attend to key j
+        """
+        b, n_q, dim = q.shape
+        hkv = torch.cat([self.null.expand(b, -1, -1), self.norm_kv(kv)], dim=1)
+        mask = torch.cat([torch.ones(b, n_q, 1, dtype=torch.bool, device=q.device), mask], dim=-1)
+
+        heads = lambda t: t.view(b, t.shape[1], self.n_heads, -1).transpose(1, 2)
+        k, v = self.to_kv(hkv).chunk(2, dim=-1)
+        y = F.scaled_dot_product_attention(
+            heads(self.to_q(self.norm_q(q))), heads(k), heads(v), attn_mask=mask[:, None])
+        q = q + self.out(y.transpose(1, 2).reshape(b, n_q, dim))
+        return q + self.mlp(self.norm_mlp(q))
+
+
+def time_features(t: torch.Tensor, n_freqs: int) -> torch.Tensor:
+    """t: (...,), in clips -> (..., 2 * n_freqs), sinusoids with periods 1, 1/2, ... 2 ** -(n_freqs - 1)"""
+    angles = 2 * math.pi * t[..., None] * (2. ** torch.arange(n_freqs, device=t.device, dtype=t.dtype))
+    return torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+
+
+class MPAnalysis(nn.Module):
+    """
+    Alternate encoder (see ENCODER_ARCH): the input is sparse-coded with
+    multiband matching pursuit, using the frozen dictionaries at
+    MP_DICT_PATH (no gradients; it's preprocessing), and every event
+    becomes a token:
+
+          embedding of (band, atom index)
+        + projection of Fourier features of the event's start time (as a
+          fraction of the clip, so comparable across bands)
+        + projection of (log |amplitude|, sign(amplitude))
+
+    A transformer over the events (no sequence order; time is only known
+    through the features), then one query per frame, built from the same
+    time features of the frame's start, cross-attends to the events.
+    Returns a per-frame feature map, like Analysis, pooled into the
+    instrument latent by InstrumentAutoencoder's latents/latents_attn heads.
+    Events that removed nothing (|amp| ~ 0) are masked out.
+    """
+
+    def __init__(
+            self, n_samples: int, frame_size: int, channels: int, dict_path: str,
+            n_layers: int = 4, n_heads: int = 4, anticausal: bool = True, n_time_freqs: int = 12,
+            output_gain: float = 0.01):
+        super().__init__()
+        self.n_samples = n_samples
+        self.n_frames = n_samples // frame_size
+        self.anticausal = anticausal
+        self.n_time_freqs = n_time_freqs
+
+        # a plain object, not a module: the dictionaries are frozen, live on
+        # `device`, and are re-read from dict_path rather than checkpointed
+        self.mp = MultibandMatchingPursuit(dict_path, n_samples, device)
+        print(f'MPAnalysis: {dict_path}, {len(self.mp.bands)} bands, {self.mp.n_steps} events per band '
+              f'({len(self.mp.bands) * self.mp.n_steps} per clip), {self.n_frames} frames')
+
+        self.atom_embedding = nn.Embedding(len(self.mp.bands) * self.mp.n_atoms, channels)
+        self.time_proj = nn.Linear(2 * n_time_freqs, channels)
+        self.amp_proj = nn.Linear(2, channels)
+        self.blocks = nn.ModuleList([EventAttentionBlock(channels, n_heads) for _ in range(n_layers)])
+        self.query = nn.Parameter(torch.zeros(1, 1, channels))
+        self.cross = EventAttentionBlock(channels, n_heads)
+        self.out_norm = nn.LayerNorm(channels)
+        self.output_gain = nn.Parameter(torch.full((1,), output_gain))
+
+    @torch.no_grad()
+    def events(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        x: (batch, 1, n_samples)
+        returns: token ids, start times (in clips) and amplitudes, each (batch, n_bands * n_steps)
+        """
+        ids, times, amps = [], [], []
+        for k, (band, xb) in enumerate(zip(self.mp.bands, self.mp.decompose(x.detach()))):
+            a, p, amp = self.mp.encode(k, xb, paired=False)
+            ids.append(a + k * self.mp.n_atoms)
+            times.append(p.float() / band.size)
+            amps.append(amp)
+        return torch.cat(ids, dim=1), torch.cat(times, dim=1), torch.cat(amps, dim=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """x: (batch, 1, n_samples) -> features (batch, channels, n_frames)"""
+        batch = x.shape[0]
+        ids, times, amps = self.events(x)
+        valid = torch.abs(amps) > 1e-8
+
+        # log |amp| is roughly in [-14, 2]; the scale just keeps it near unit range
+        amp_feat = torch.stack([torch.log(torch.abs(amps) + 1e-6) / 4., torch.sign(amps)], dim=-1)
+        h = self.atom_embedding(ids) \
+            + self.time_proj(time_features(times, self.n_time_freqs)) \
+            + self.amp_proj(amp_feat)
+
+        mask = valid[:, None, :].expand(-1, h.shape[1], -1)
+        if self.anticausal:
+            mask = mask & (times[:, None, :] >= times[:, :, None])
+        for block in self.blocks:
+            h = block(h, h, mask)
+
+        frame_times = torch.arange(self.n_frames, device=x.device, dtype=times.dtype) / self.n_frames
+        q = self.query + self.time_proj(time_features(frame_times, self.n_time_freqs))[None]
+        q = q.expand(batch, -1, -1)
+        mask = valid[:, None, :].expand(-1, self.n_frames, -1)
+        if self.anticausal:
+            mask = mask & (times[:, None, :] >= frame_times[None, :, None])
+        q = self.cross(q, h, mask)
+
+        return (self.out_norm(q) * self.output_gain).permute(0, 2, 1)
+
+
 def make_tension_dictionary(
         size: int,
         exponent_range: Tuple[float, float],
@@ -1056,6 +1213,16 @@ class InstrumentAutoencoder(nn.Module):
                 n_heads=TRANSFORMER_N_HEADS,
                 anticausal=TRANSFORMER_ANTICAUSAL,
                 level_mode=TRANSFORMER_LEVEL_MODE)
+        elif ENCODER_ARCH == 'mp':
+            if MP_DICT_PATH is None:
+                raise ValueError("ENCODER_ARCH 'mp' requires --mp-dict-path")
+            self.analysis = MPAnalysis(
+                n_samples, control_rate, channels, MP_DICT_PATH,
+                n_layers=MP_ENCODER_N_LAYERS,
+                n_heads=MP_ENCODER_N_HEADS,
+                anticausal=MP_ENCODER_ANTICAUSAL,
+                n_time_freqs=MP_ENCODER_TIME_FREQS,
+                output_gain=MP_ENCODER_OUTPUT_GAIN)
         else:
             self.analysis = Analysis(n_samples, control_rate, channels)
 
@@ -1080,7 +1247,7 @@ class InstrumentAutoencoder(nn.Module):
         if ENCODER_ARCH != 'unet':
             # with UNetAnalysis, the pooled bottleneck is the instrument
             # latent directly -- no separate attention-pooling heads needed.
-            # 'conv' and 'transformer' both instead return a per-frame
+            # 'conv', 'transformer' and 'mp' all instead return a per-frame
             # feature map, pooled here.
             self.latents = ControlSignalCreator(
                 channels, channels, n_to_keep=n_to_keep, sparsify=False)
@@ -2175,12 +2342,15 @@ class LayerController(nn.Module):
 # spiking = SpikingModel(64, 64, 64, 64, 64).to(device)
 
 # which reconstruction loss `loss_func` computes (set by --loss):
-#   'multiband'  -- L1 between multiband spectrograms (below)
+#   'multiband'  -- the dense, spectrogram L1 loss (`dense_loss`, below)
 #   'pointcloud' -- the matching pursuit point cloud loss
 #                   (modules/mp_pointcloud_loss.py), using the dictionaries
 #                   at MP_DICT_PATH (set by --mp-dict-path)
+#   'hybrid'     -- dense_loss + POINTCLOUD_WEIGHT * the point cloud loss
+#                   (set by --pointcloud-weight)
 LOSS = 'multiband'
 MP_DICT_PATH = None
+POINTCLOUD_WEIGHT = 1.
 
 # MPPointCloudLoss instances, built lazily (the clip length is only known at
 # the first call), keyed by n_samples
@@ -2190,7 +2360,7 @@ _POINTCLOUD_LOSSES = {}
 def pointcloud_loss_for(n_samples: int) -> MPPointCloudLoss:
     if n_samples not in _POINTCLOUD_LOSSES:
         if MP_DICT_PATH is None:
-            raise ValueError('--loss pointcloud requires --mp-dict-path')
+            raise ValueError('--loss pointcloud/hybrid requires --mp-dict-path')
         _POINTCLOUD_LOSSES[n_samples] = MPPointCloudLoss(MP_DICT_PATH, n_samples, device)
     return _POINTCLOUD_LOSSES[n_samples]
 
@@ -2201,6 +2371,16 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     if LOSS == 'pointcloud':
         loss, _ = pointcloud_loss_for(a.shape[-1])(a, b)
         return loss
+
+    if LOSS == 'hybrid':
+        pc, _ = pointcloud_loss_for(a.shape[-1])(a, b)
+        return dense_loss(a, b) + POINTCLOUD_WEIGHT * pc
+
+    return dense_loss(a, b)
+
+
+def dense_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """a: the target, b: the reconstruction, each (batch, 1, n_samples)"""
 
     # base_loss = spiking.compute_multiband_loss(a, b, hard=True)
     base_loss = 0
@@ -3829,12 +4009,21 @@ if __name__ == '__main__':
         help='overfit_direct only: the public S3 bucket each exported instrument is also uploaded to, '
              "for short `?uri=` share links (created if it doesn't exist); '' disables uploads")
     parser.add_argument(
-        '--loss', choices=['multiband', 'pointcloud'], default=LOSS,
-        help="reconstruction loss, in every mode: 'multiband' spectrogram L1, or the matching pursuit "
-             "'pointcloud' loss (see LOSS and modules/mp_pointcloud_loss.py)")
+        '--loss', choices=['multiband', 'pointcloud', 'hybrid'], default=LOSS,
+        help="reconstruction loss, in every mode: 'multiband' spectrogram L1, the matching pursuit "
+             "'pointcloud' loss (see LOSS and modules/mp_pointcloud_loss.py), or 'hybrid', their "
+             "weighted sum (see --pointcloud-weight)")
     parser.add_argument(
         '--mp-dict-path', default=None,
-        help="--loss pointcloud only: .npz of dictionaries from jax_multiband_mp.py / jax_mp_pointcloud_vae.py")
+        help="--loss pointcloud/hybrid and --encoder mp only: .npz of dictionaries from "
+             "jax_multiband_mp.py / jax_mp_pointcloud_vae.py")
+    parser.add_argument(
+        '--encoder', choices=['conv', 'unet', 'transformer', 'mp'], default=ENCODER_ARCH,
+        help="the encoder (see ENCODER_ARCH); 'mp' encodes with matching pursuit, then a transformer over "
+             "its events, and needs --mp-dict-path")
+    parser.add_argument(
+        '--pointcloud-weight', type=float, default=POINTCLOUD_WEIGHT,
+        help='--loss hybrid only: weight of the point cloud loss, added to the spectrogram L1 loss')
 
     parser.add_argument(
         '--resume', default=None,
@@ -3843,12 +4032,16 @@ if __name__ == '__main__':
 
     args = parser.parse_args()
 
-    if args.loss == 'pointcloud' and args.mp_dict_path is None:
-        parser.error('--loss pointcloud requires --mp-dict-path')
+    if args.loss in ('pointcloud', 'hybrid') and args.mp_dict_path is None:
+        parser.error(f'--loss {args.loss} requires --mp-dict-path')
+    if args.encoder == 'mp' and args.mp_dict_path is None:
+        parser.error('--encoder mp requires --mp-dict-path')
 
     # module scope, so this rebinds the global every function reads
     LOSS = args.loss
     MP_DICT_PATH = args.mp_dict_path
+    POINTCLOUD_WEIGHT = args.pointcloud_weight
+    ENCODER_ARCH = args.encoder
     USE_REVERB = not args.no_reverb
     INTEGRATOR = args.integrator
     FIXED_EXCITATION = args.excitation

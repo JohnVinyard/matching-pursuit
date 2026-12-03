@@ -29,6 +29,9 @@ their density per second.
 
 Only the 'full' and 'random' frequency features are ported ('pca' needs a
 fitting pass on the target data first).
+
+`MultibandMatchingPursuit` (the dictionaries, bands and the search itself)
+is also used on its own, as an encoder, by `parallel.py`'s MPAnalysis.
 """
 import math
 from dataclasses import dataclass
@@ -78,7 +81,8 @@ def load_dictionaries(path: str, n_samples: int) -> Tuple[int, List[Tuple[int, n
     `n_samples`, atoms) for every band, lowest first
     """
     stored = np.load(path)
-    sizes = sorted(int(k.split('_')[1]) for k in stored.files)
+    # other entries (e.g. jax_multiband_mp.py's 'step') aren't dictionaries
+    sizes = sorted(int(k.split('_')[1]) for k in stored.files if k.startswith('band_'))
     learned_on = sizes[-1]
     if n_samples % learned_on != 0 or not _is_pow2(n_samples // learned_on):
         raise ValueError(
@@ -88,63 +92,48 @@ def load_dictionaries(path: str, n_samples: int) -> Tuple[int, List[Tuple[int, n
     return factor, [(size * factor, stored[f'band_{size}'].astype(np.float32)) for size in sizes]
 
 
-class MPPointCloudLoss:
+class MultibandMatchingPursuit:
+    """
+    Frozen multiband dictionaries, and the randomized, frequency-domain
+    matching pursuit search (`jax_multiband_mp.py`), with no gradients.
+    """
+
     def __init__(
             self,
             dict_path: str,
             n_samples: int,
             device,
             n_steps: Optional[int] = None,
-            n_time_bins: Optional[int] = None,
             n_positions: Optional[int] = None,
             n_coeffs: Optional[int] = None,
             sampling: str = 'uniform',
             selection: str = 'envelope',
-            time_sharpness: float = 2.,
-            time_weight: float = 10.,
-            freq_feature: str = 'full',
-            freq_weight: float = 32.,
-            proj_dim: int = 32,
-            use_checkpointing: bool = True,
-            reference_n_steps: int = 64,
-            reference_time_bins: int = 64,
-            reference_n_positions: int = 512):
+            reference_n_steps: int = 128):
         """
-        n_steps, n_time_bins, n_positions default to the reference values
-        (jax_mp_pointcloud_vae's defaults) times the clip length factor.
-        n_coeffs defaults to every bin of the lowest band's passband (so the
-        lowest band is exact), constant across bands.
-        use_checkpointing: recompute each step's intermediates in the
-        backward pass rather than storing them; much less memory, ~1 extra
-        forward pass of the feature replay.
+        n_steps defaults to the reference value (jax_mp_pointcloud_vae's
+        default) times the clip length factor.  n_positions defaults to the
+        lowest band's size (as in jax_multiband_mp.py), so its coarse search
+        is exact.  n_coeffs defaults to every bin of the lowest band's
+        passband (so the lowest band is exact), constant across bands.
         """
         if sampling not in ('uniform', 'magnitude', 'topk'):
             raise ValueError(sampling)
         if selection not in ('envelope', 'real'):
             raise ValueError(selection)
-        if freq_feature not in ('full', 'random'):
-            raise ValueError(f"{freq_feature}: only 'full' and 'random' are ported")
 
         factor, stored = load_dictionaries(dict_path, n_samples)
+        self.dict_path = dict_path
         self.factor = factor
+        self.learned_on = stored[-1][0] // factor
         self.n_samples = n_samples
         self.device = device
         self.n_steps = n_steps or reference_n_steps * factor
-        self.n_time_bins = n_time_bins or reference_time_bins * factor
         self.sampling = sampling
         self.selection = selection
-        self.time_sharpness = time_sharpness
-        self.time_weight = time_weight
-        self.freq_feature = freq_feature
-        self.freq_weight = freq_weight
-        self.proj_dim = proj_dim
-        self.use_checkpointing = use_checkpointing
 
         min_size = stored[0][0]
-        n_positions = min(n_positions or reference_n_positions * factor, min_size)
+        n_positions = min(n_positions or min_size, min_size)
         n_coeffs = n_coeffs or (min_size // 2 + 1)
-        if min_size % self.n_time_bins != 0:
-            raise ValueError(f'n_time_bins ({self.n_time_bins}) must divide the lowest band size ({min_size})')
         if not _is_pow2(n_positions):
             raise ValueError('n_positions must be a power of two')
         self.min_size = min_size
@@ -164,10 +153,15 @@ class MPPointCloudLoss:
             # zero-padded to the band's size; atoms always fit within the band, so no wrap-around
             self.atom_specs.append(torch.fft.rfft(a, n=size, dim=-1))
 
-        print(f'MPPointCloudLoss: {dict_path}, learned on {stored[-1][0] // factor}-sample clips, '
-              f'scaled x{factor} for {n_samples}; {len(self.bands)} bands '
-              f'({self.bands[0].size}..{self.bands[-1].size}), {self.n_steps} events and '
-              f'{self.n_time_bins} time bins per band')
+    @property
+    def n_atoms(self) -> int:
+        return self.atoms[0].shape[0]
+
+    def decompose(self, x: torch.Tensor) -> List[torch.Tensor]:
+        """x: (batch, n_samples) or (batch, 1, n_samples) -> one (batch, size) signal per band, lowest first"""
+        batch = x.shape[0]
+        bands = fft_frequency_decompose(x.reshape(batch, 1, -1), self.min_size)
+        return [bands[band.size].reshape(batch, -1) for band in self.bands]
 
     # ------------------------------------------------------------------
     # helpers
@@ -185,17 +179,19 @@ class MPPointCloudLoss:
     # 1. choosing events (no gradients)
 
     @torch.no_grad()
-    def encode(self, k: int, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def encode(self, k: int, x: torch.Tensor, paired: bool = True) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        x: (2 * batch, size), targets then reconstructions; with uniform
-        sampling, example i and example batch + i share bins at every step
-        returns: atom indices and positions, each (2 * batch, n_steps)
+        x: (2 * batch, size), targets then reconstructions, if `paired`; with
+        uniform or magnitude sampling, example i and example batch + i share
+        bins (or noise) at every step.  Otherwise, (batch, size), with every
+        example sampled independently.
+        returns: atom indices, positions and amplitudes, each (rows, n_steps)
         """
         band = self.bands[k]
         specs = self.atom_specs[k]
         n_atoms = specs.shape[0]
         b2, n = x.shape
-        half = b2 // 2
+        half = b2 // 2 if paired else b2
         n_freqs = n // 2 + 1
         n_pos = band.n_positions
 
@@ -207,6 +203,7 @@ class MPPointCloudLoss:
         residual_spec = torch.fft.rfft(x)
         atom_index = torch.zeros(b2, self.n_steps, dtype=torch.long, device=self.device)
         position = torch.zeros(b2, self.n_steps, dtype=torch.long, device=self.device)
+        amplitude = torch.zeros(b2, self.n_steps, device=self.device)
         rows = torch.arange(b2, device=self.device)
 
         for s in range(self.n_steps):
@@ -215,7 +212,7 @@ class MPPointCloudLoss:
                 bins = bins[None, :].expand(b2, -1)
             elif self.sampling == 'uniform':
                 b = torch.randint(0, band.n_bins, (half, band.n_coeffs), device=self.device) + band.lo_bin
-                bins = torch.cat([b, b], dim=0)
+                bins = torch.cat([b, b], dim=0) if paired else b
             else:
                 log_mag = torch.log(residual_spec[:, band.lo_bin:].abs() + 1e-12)
                 if self.sampling == 'magnitude':
@@ -223,7 +220,7 @@ class MPPointCloudLoss:
                     # residuals choose identical bins
                     u = torch.rand(half, log_mag.shape[-1], device=self.device).clamp_min(1e-12)
                     gumbel = -torch.log(-torch.log(u))
-                    log_mag = log_mag + torch.cat([gumbel, gumbel], dim=0)
+                    log_mag = log_mag + (torch.cat([gumbel, gumbel], dim=0) if paired else gumbel)
                 bins = torch.topk(log_mag, band.n_coeffs, dim=-1).indices + band.lo_bin
 
             # (2B, n_atoms, M): products at the chosen bins only
@@ -251,8 +248,61 @@ class MPPointCloudLoss:
 
             atom_index[:, s] = a
             position[:, s] = p
+            amplitude[:, s] = amp[:, 0]
 
-        return atom_index, position
+        return atom_index, position, amplitude
+
+
+class MPPointCloudLoss(MultibandMatchingPursuit):
+    def __init__(
+            self,
+            dict_path: str,
+            n_samples: int,
+            device,
+            n_steps: Optional[int] = None,
+            n_time_bins: Optional[int] = None,
+            n_positions: Optional[int] = None,
+            n_coeffs: Optional[int] = None,
+            sampling: str = 'uniform',
+            selection: str = 'envelope',
+            time_sharpness: float = 2.,
+            time_weight: float = 10.,
+            freq_feature: str = 'full',
+            freq_weight: float = 32.,
+            proj_dim: int = 32,
+            use_checkpointing: bool = True,
+            reference_n_steps: int = 128,
+            reference_time_bins: int = 64):
+        """
+        See MultibandMatchingPursuit for the search's arguments.
+        n_time_bins defaults to the reference value times the clip length
+        factor.
+        use_checkpointing: recompute each step's intermediates in the
+        backward pass rather than storing them; much less memory, ~1 extra
+        forward pass of the feature replay.
+        """
+        if freq_feature not in ('full', 'random'):
+            raise ValueError(f"{freq_feature}: only 'full' and 'random' are ported")
+
+        super().__init__(
+            dict_path, n_samples, device, n_steps=n_steps, n_positions=n_positions, n_coeffs=n_coeffs,
+            sampling=sampling, selection=selection, reference_n_steps=reference_n_steps)
+
+        self.n_time_bins = n_time_bins or reference_time_bins * self.factor
+        self.time_sharpness = time_sharpness
+        self.time_weight = time_weight
+        self.freq_feature = freq_feature
+        self.freq_weight = freq_weight
+        self.proj_dim = proj_dim
+        self.use_checkpointing = use_checkpointing
+
+        if self.min_size % self.n_time_bins != 0:
+            raise ValueError(f'n_time_bins ({self.n_time_bins}) must divide the lowest band size ({self.min_size})')
+
+        print(f'MPPointCloudLoss: {dict_path}, learned on {self.learned_on}-sample clips, '
+              f'scaled x{self.factor} for {n_samples}; {len(self.bands)} bands '
+              f'({self.bands[0].size}..{self.bands[-1].size}), {self.n_steps} events and '
+              f'{self.n_time_bins} time bins per band')
 
     # ------------------------------------------------------------------
     # 2. event features (differentiable, with the choices held fixed)
@@ -338,7 +388,7 @@ class MPPointCloudLoss:
             xt = target_bands[band.size].reshape(batch, -1)
             xr = recon_bands[band.size].reshape(batch, -1)
 
-            atom_index, position = self.encode(k, torch.cat([xt, xr.detach()], dim=0))
+            atom_index, position, _ = self.encode(k, torch.cat([xt, xr.detach()], dim=0))
 
             # one replay for both (the cost is mostly per-step overhead, not
             # compute); `xt` is detached, so gradients only reach `xr`

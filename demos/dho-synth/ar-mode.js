@@ -13,10 +13,22 @@
 //     which spreads over roughly half the nodes, from delivering many
 //     times a click's energy -- more so the larger n1 is.
 // A refractory period after each strike suppresses near-duplicate events.
-// Each event also kicks a decaying 'excite' envelope with the same pattern,
-// so the continuous excitation modes (sustained, bow/pulse, wind/noise, and
-// a trained resonator's learned noise/bow mix) -- which only respond to
-// held 'excite' weights, never to strikes -- get driven too.
+//
+// Strikes only make sense in 'impulse' (pluck) mode. The continuous modes
+// (sustained, bow/pulse, wind/noise) only respond to held 'excite' weights,
+// so in those the trigger hand drives a continuous, bow-like signal
+// instead: every frame,
+//   - pattern = relu(|M . delta| - mean): the *absolute* projection, so
+//     moving back and forth along one axis keeps the same pattern (a bow
+//     stroke and its return hit the same strings) while the axis/shape of
+//     the motion selects which nodes;
+//   - level = (||delta|| - floor) * bow gain, the pattern scaled to sum to
+//     that (a held press on the energy plane sums to 1.6); the floor
+//     swallows tracker jitter so a still hand is silent;
+//   - smoothed per node with a fast attack and a slower (configurable)
+//     release, so the sound swells with motion and dies away after it.
+// A trained resonator ('learned') gets both: its excitation mixes a strike
+// share with noise/bow shares.
 //
 // MOD HAND: continuously drives either damping or tension-mod (toggled), on
 // both layers. Each finger gets an "openness" in [0, 1] -- 0 when curled
@@ -56,8 +68,10 @@ const config = {
   maxNorm: 1.0, // ||delta|| above this is treated as a tracking glitch
   refractoryMs: 150, // dead time after a strike
   gain: 5, // sum of strike weights = ||delta|| * gain (a click sums to 1.6)
-  exciteLevel: 1, // excite envelope peak, relative to the strike's weights
-  exciteDecayMs: 300, // excite envelope time constant (exp decay)
+  bowGain: 20, // sum of continuous excite weights = (||delta|| - floor) * bowGain
+  bowFloor: 0.01, // ||delta|| below this counts as a still hand
+  bowAttackMs: 30, // continuous excite rise time constant
+  bowReleaseMs: 250, // continuous excite fall time constant
   modGain: 1.6, // peak mod weight with the hand fully open (UI planes peak at 1.6)
   modSmoothing: 0.5, // EMA factor on finger openness, 0 = none
   modTarget: 'dampen', // 'dampen' | 'tensionmod' (worklet message types)
@@ -212,8 +226,9 @@ export async function startAR(overlayEl) {
     ['#ar-max', 'maxNorm', (v) => v.toFixed(2)],
     ['#ar-refractory', 'refractoryMs', (v) => `${Math.round(v)} ms`],
     ['#ar-gain', 'gain', (v) => v.toFixed(1)],
-    ['#ar-excite-level', 'exciteLevel', (v) => v.toFixed(2)],
-    ['#ar-excite-decay', 'exciteDecayMs', (v) => `${Math.round(v)} ms`],
+    ['#ar-bow-gain', 'bowGain', (v) => v.toFixed(1)],
+    ['#ar-bow-floor', 'bowFloor', (v) => v.toFixed(3)],
+    ['#ar-bow-release', 'bowReleaseMs', (v) => `${Math.round(v)} ms`],
     ['#ar-mod-gain', 'modGain', (v) => v.toFixed(2)],
   ];
   function updateMeterMarks() {
@@ -248,35 +263,59 @@ export async function startAR(overlayEl) {
     bridge.getWorkletNode()?.port.postMessage({ type: 'excite', weights: new Array(bridge.state.n1).fill(0) });
   });
 
-  // --- excite envelope --------------------------------------------------
-  // Per-node, decays exponentially every animation frame; a new event
-  // raises each node to at least its new level (max, not sum, so rapid
-  // retriggers don't pile up). Sent every frame while non-zero, then one
-  // final all-zero message.
-  let exciteEnv = new Float32Array(0);
-  let exciteActive = false;
+  // --- continuous (bow) excite -----------------------------------------
+  // bowTarget is set on each video frame from the trigger hand's motion;
+  // bowLevel follows it every animation frame through a one-pole filter
+  // (attack when rising, release when falling) and is sent as 'excite'.
+  // Sent every frame while non-zero, then one final all-zero message.
+  let bowTarget = new Float32Array(0);
+  let bowLevel = new Float32Array(0);
+  let bowActive = false;
   let lastTick = performance.now();
-  function tickExcite(now) {
+  function tickBow(now) {
     const dt = now - lastTick;
     lastTick = now;
-    if (!exciteActive) return;
-    const k = Math.exp(-dt / Math.max(1, config.exciteDecayMs));
+    if (!bowActive) return;
+    const up = 1 - Math.exp(-dt / Math.max(1, config.bowAttackMs));
+    const down = 1 - Math.exp(-dt / Math.max(1, config.bowReleaseMs));
     let peak = 0;
-    for (let j = 0; j < exciteEnv.length; j++) {
-      exciteEnv[j] *= k;
-      peak = Math.max(peak, exciteEnv[j]);
+    for (let j = 0; j < bowLevel.length; j++) {
+      const d = bowTarget[j] - bowLevel[j];
+      bowLevel[j] += d * (d > 0 ? up : down);
+      peak = Math.max(peak, bowLevel[j], bowTarget[j]);
     }
     if (peak < 1e-3) {
-      exciteEnv.fill(0);
-      exciteActive = false;
+      bowLevel.fill(0);
+      bowActive = false;
     }
-    bridge.getWorkletNode()?.port.postMessage({ type: 'excite', weights: Array.from(exciteEnv) });
+    bridge.getWorkletNode()?.port.postMessage({ type: 'excite', weights: Array.from(bowLevel) });
   }
-  function kickExcite(weights) {
-    for (let j = 0; j < exciteEnv.length; j++) {
-      exciteEnv[j] = Math.max(exciteEnv[j], weights[j] * config.exciteLevel);
+  function setBowTarget(delta, norm) {
+    const level = Math.max(0, norm - config.bowFloor) * config.bowGain;
+    if (level <= 0) {
+      bowTarget.fill(0);
+      return;
     }
-    exciteActive = config.exciteLevel > 0;
+    let mean = 0;
+    for (let j = 0; j < n1; j++) {
+      const row = matrix[j];
+      let s = 0;
+      for (let k = 0; k < VEC_DIM; k++) s += row[k] * delta[k];
+      bowTarget[j] = Math.abs(s);
+      mean += bowTarget[j];
+    }
+    mean /= n1;
+    let total = 0;
+    for (let j = 0; j < n1; j++) {
+      bowTarget[j] = Math.max(0, bowTarget[j] - mean);
+      total += bowTarget[j];
+    }
+    if (total <= 0) {
+      bowTarget.fill(0);
+      return;
+    }
+    for (let j = 0; j < n1; j++) bowTarget[j] *= level / total;
+    bowActive = true;
   }
 
   // --- toggles ----------------------------------------------------------
@@ -325,8 +364,9 @@ export async function startAR(overlayEl) {
     n2 = bridge.state.n2;
     matrix = randomProjection(n1, VEC_DIM);
     patterns = fingerPatterns(n1 + n2);
-    exciteEnv = new Float32Array(n1);
-    exciteActive = true; // flush a zero message at the new size
+    bowTarget = new Float32Array(n1);
+    bowLevel = new Float32Array(n1);
+    bowActive = true; // flush a zero message at the new size
     eventBars = makeBars($('#ar-event'), n1, 'ar-bar');
     modBars1 = makeBars($('#ar-mod1'), n1, 'ar-bar mod');
     modBars2 = makeBars($('#ar-mod2'), n2, 'ar-bar mod');
@@ -349,7 +389,6 @@ export async function startAR(overlayEl) {
     for (let j = 0; j < n1; j++) weights[j] *= scale;
 
     bridge.getWorkletNode()?.port.postMessage({ type: 'strike', weights });
-    kickExcite(weights);
     setBars(eventBars, weights, Math.max(...weights));
     return true;
   }
@@ -428,11 +467,26 @@ export async function startAR(overlayEl) {
   }
 
   // --- main loop ----------------------------------------------------------
+  const eventControls = $('#ar-event-controls');
+  const bowControls = $('#ar-bow-controls');
+  const modeLabel = $('#ar-drive-mode');
+  let shownMode = '';
+  function showModeControls(events, continuous) {
+    const key = `${events}:${continuous}`;
+    if (key === shownMode) return;
+    shownMode = key;
+    eventControls.hidden = !events;
+    bowControls.hidden = !continuous;
+    modeLabel.textContent = events && continuous ? 'strikes + continuous' : events ? 'strikes' : 'continuous';
+    meter.classList.toggle('no-threshold', !events);
+  }
+
 
   function frame() {
     rafHandle = requestAnimationFrame(frame);
     if (bridge.state.n1 !== n1 || bridge.state.n2 !== n2) rebuildProjections();
-    tickExcite(performance.now());
+    tickBow(performance.now());
+    if (bowActive) setBars(eventBars, bowLevel, Math.max(...bowLevel));
     if (video.currentTime === lastVideoTime) return;
     lastVideoTime = video.currentTime;
 
@@ -441,6 +495,7 @@ export async function startAR(overlayEl) {
 
     // trigger hand
     let norm = 0;
+    delta.fill(0);
     if (roles.trigger) {
       const lms = roles.trigger.landmarks;
       const cur = new Float32Array(VEC_DIM);
@@ -463,9 +518,19 @@ export async function startAR(overlayEl) {
     }
     prevPresent = roles.trigger !== null;
 
-    if (now - lastEventAt >= config.refractoryMs && norm > config.threshold && norm < config.maxNorm) {
+    // which kind(s) of drive the current excitation mode responds to
+    const mode = bridge.state.excitationMode;
+    const events = mode === 'impulse' || mode === 'learned';
+    const continuous = mode !== 'impulse';
+    showModeControls(events, continuous);
+
+    const glitch = norm >= config.maxNorm;
+    if (events && !glitch && now - lastEventAt >= config.refractoryMs && norm > config.threshold) {
       if (trigger(delta, norm)) lastEventAt = now;
     }
+    // a glitch frame holds the previous target rather than reading as motion
+    if (!continuous) bowTarget.fill(0);
+    else if (!glitch) setBowTarget(delta, norm);
     meterFill.style.width = `${Math.min(100, (norm / config.maxNorm) * 100)}%`;
     meterFill.classList.toggle('refractory', now - lastEventAt < config.refractoryMs);
 

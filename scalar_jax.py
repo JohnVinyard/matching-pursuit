@@ -57,6 +57,18 @@ What the multiscale loss looks at matters as much as the scales:
               (and occasionally spurious minima) on the grid of each level.
               1-D representations only.
     single    the finest scale only; the no-multiscale baseline.
+    w1        not a stack of scales, but optimal transport: the circular
+              Wasserstein-1 distance between the two representations, each
+              normalized to unit mass, i.e. how far mass must move to turn one
+              into the other.  In 1-D it is the L1 distance between the
+              cumulative sums, after subtracting their median difference
+              (the circle has no fixed origin).  For a pure translation it
+              is exactly |shift error| in samples, so its gradient is +-1 at
+              any distance, overlapping or not.  Normalizing discards gain,
+              so a second term, the relative difference in total mass, is
+              added; it is constant for `--template fixed`.
+              Needs a non-negative 1-D representation: `energy` or
+              `envelope`, which is the default here.
 
 Every level is compared with L1; levels preserve the signal's sum, so the
 per-level losses are on comparable scales.  (L2 did much worse in a quick
@@ -77,6 +89,7 @@ A trial is solved when:
     python scalar_jax.py --template frequency         # learn frequency + shift
     python scalar_jax.py --template frequency --no-freq-blur
     python scalar_jax.py --template free              # learn raw samples + shift
+    python scalar_jax.py --scales w1                  # transport instead of blurs
     python scalar_jax.py --landscape                  # plot loss vs. shift (fixed) or
                                                       # vs. shift and frequency (frequency)
 """
@@ -214,6 +227,25 @@ def stft_magnitude(x: jnp.ndarray, window: int, hop: int, exponent: float = 1.) 
     return jnp.abs(jnp.fft.rfft(frames, axis=-1, norm='ortho')) ** exponent
 
 
+def circular_w1(a: jnp.ndarray, b: jnp.ndarray) -> jnp.ndarray:
+    """
+    Wasserstein-1 distance, in samples, between non-negative `a` and `b` on
+    a circle, after normalizing each to unit mass.  On a line it would be
+    sum |cumsum(a) - cumsum(b)|; on a circle the cut point is arbitrary,
+    which shifts the cumsum difference by a constant, and the best constant
+    is its median (Rabin, Delon & Gousseau, "Transportation distances on
+    the circle").
+
+    The median is held constant for the gradient: it minimizes the sum, so
+    the derivative with respect to it is zero there (envelope theorem).
+    Where the cumsum difference is flat at the median, sign(0) = 0 can make
+    the gradient's magnitude wrong, but not its sign.
+    """
+    d = jnp.cumsum(a / a.sum() - b / b.sum())
+    c = jax.lax.stop_gradient(jnp.median(d))
+    return jnp.abs(d - c).sum()
+
+
 def make_per_scale_losses(
         representation: str,
         scales: str,
@@ -223,10 +255,13 @@ def make_per_scale_losses(
         spectrogram_exponent: float = 2.):
     """
     Returns `per_scale_losses(recon, target)`: the L1 distance at each
-    scale, finest first.
+    scale, finest first.  For `w1`: the transport distance as a fraction of
+    the buffer, then the relative difference in total mass.
     """
-    if representation == 'spectrogram' and scales == 'pyramid':
-        raise ValueError('--scales pyramid only supports 1-D representations')
+    if representation == 'spectrogram' and scales in ('pyramid', 'w1'):
+        raise ValueError(f'--scales {scales} only supports 1-D representations')
+    if representation == 'raw' and scales == 'w1':
+        raise ValueError('--scales w1 needs a non-negative representation (energy or envelope)')
 
     def represent(x):
         if representation == 'raw':
@@ -251,6 +286,11 @@ def make_per_scale_losses(
         raise ValueError(f'Unknown scales {scales}')
 
     def per_scale_losses(recon, target):
+        if scales == 'w1':
+            r, t = represent(recon), represent(target)
+            return jnp.stack([
+                circular_w1(r, t) / r.shape[-1],
+                jnp.abs(r.sum() - t.sum()) / t.sum()])
         rl, tl = levels(represent(recon)), levels(represent(target))
         return jnp.stack([jnp.abs(a - b).sum() for a, b in zip(rl, tl)])
 
@@ -376,7 +416,7 @@ def main():
     parser.add_argument(
         '--representation', choices=['raw', 'energy', 'envelope', 'spectrogram'], default=None,
         help='default: envelope for --template fixed, spectrogram otherwise')
-    parser.add_argument('--scales', choices=['blur', 'pyramid', 'single'], default='blur')
+    parser.add_argument('--scales', choices=['blur', 'pyramid', 'single', 'w1'], default='blur')
     parser.add_argument('--window', type=int, default=512, help='spectrogram window size')
     parser.add_argument('--hop', type=int, default=128, help='spectrogram hop size')
     parser.add_argument(
@@ -413,9 +453,11 @@ def main():
     if args.template_size > n:
         parser.error('--template-size must not exceed --n-samples')
     if args.representation is None:
-        args.representation = 'envelope' if args.template == 'fixed' else 'spectrogram'
-    if args.representation == 'spectrogram' and args.scales == 'pyramid':
-        parser.error('--scales pyramid only supports 1-D representations')
+        args.representation = 'envelope' if args.template == 'fixed' or args.scales == 'w1' else 'spectrogram'
+    if args.representation == 'spectrogram' and args.scales in ('pyramid', 'w1'):
+        parser.error(f'--scales {args.scales} only supports 1-D representations')
+    if args.representation == 'raw' and args.scales == 'w1':
+        parser.error('--scales w1 needs a non-negative representation (energy or envelope)')
     if args.alternate < 0:
         parser.error('--alternate must be >= 0')
     if args.alternate and args.template == 'fixed':

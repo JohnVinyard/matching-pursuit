@@ -99,7 +99,12 @@ the candidates are trained where the events really are, which is also what
 makes those frames win the selection.
 """
 import argparse
+import glob
 import itertools
+import json
+import os
+import sys
+import time
 from typing import Optional, Tuple
 
 import equinox as eqx
@@ -678,6 +683,32 @@ def sawtooth(cycles_per_sample: jnp.ndarray, n_samples: int) -> jnp.ndarray:
 # sample-rate integrator (see ParallelGenerator.excitation)
 EXCITATIONS = ('impulse', 'noise', 'bow')
 
+# overflow guard for ParallelGenerator's (log10) tension: the base exponent
+# and the bow's are sigmoid-bounded, but the modulations added to the base
+# -- the tension modulation and, above all, the previous layer's output,
+# routed (FM: up to |output_gain| times a router column's abs sum, neither
+# bounded) -- are not, and float32 `10 ** x` overflows at x ~ 38.5.  The
+# frequency is clipped below Nyquist *after* the exponential, so the
+# forward pass still looks fine, but the gradient through the overflow is
+# NaN.  So the total is capped by soft_ceiling first, MARGIN decades above
+# the tension whose frequency is clipped (~9.2 at PARALLEL_DT, so ~12.2):
+# above that it sounds the same anyway.  SHARPNESS: the cap lowers the
+# exponent by log(1 + e ** (-SHARPNESS * decades below the ceiling)) /
+# SHARPNESS: ~1e-11 decades 3 below (exactly 0 in float32), ~0.09 at the
+# ceiling; above it, the gradient fades by e ** -SHARPNESS per decade
+TENSION_CEILING_MARGIN = 3.
+TENSION_CEILING_SHARPNESS = 8.
+PARALLEL_LOG_TENSION_CEILING = 2 * np.log10(0.95 * np.pi / PARALLEL_DT) + TENSION_CEILING_MARGIN
+
+
+def soft_ceiling(x: jnp.ndarray, ceiling: float, sharpness: float = TENSION_CEILING_SHARPNESS) -> jnp.ndarray:
+    """
+    a smooth min(x, ceiling): x well below (exactly, in floating point), ->
+    ceiling above, with a gradient that fades (as sigmoid(sharpness *
+    (ceiling - x))) rather than vanishing outright
+    """
+    return x - jax.nn.softplus(sharpness * (x - ceiling)) / sharpness
+
 
 class ParallelLayerHeads(eqx.Module):
     """
@@ -1021,11 +1052,13 @@ class ParallelGenerator(eqx.Module):
         damping = jnp.clip(p['damping'][:, None] + damp_mod, 0., 1.)
         mass = p['mass'][:, None] * self.mass_coeff
 
-        # modulations accumulate in log10 space; the base tension's
-        # exponent is bounded, so this is the only unbounded exponential
+        # modulations accumulate in log10 space; the base tension's exponent
+        # is bounded, but the modulations aren't, so the total is capped
+        # before anything exponentiates it (see TENSION_CEILING_MARGIN)
         log_tension = p['log_tension'][:, None] + self.upsample(tension_mod)
         if previous is not None:
             log_tension = log_tension + p['tension_router'].T @ previous
+        log_tension = soft_ceiling(log_tension, PARALLEL_LOG_TENSION_CEILING)
 
         if self.integrator == 'sample_rate':
             z = self.resonate(self.excitation(p, forces, key), damping, log_tension, mass)
@@ -1061,6 +1094,38 @@ class ParallelGenerator(eqx.Module):
         room = room / (jnp.linalg.norm(room) + 1e-8)
         wet = fft_convolve(dry, room, self.n_samples)
         return p['room_mix'][0] * dry + p['room_mix'][1] * wet
+
+    def diagnostics(self, event: jnp.ndarray) -> dict:
+        """
+        Overflow warning signs for one event, from its parameters alone (no
+        rendering, so cheap): bounds on what `layer` exponentiates, before
+        the soft ceiling, since each layer's output is tanh-bounded by its
+        output gain:
+          - fm_bound: the largest possible FM term, |previous output_gain|
+            times the largest abs column sum of the tension router
+          - log10_tension_bound: the largest base exponent, plus the largest
+            tension modulation, plus fm_bound
+        and mass_min (the floor is 1e-5 * mass_coeff), damping_max,
+        output_gain_max (what feeds the FM), and log10_bow_tension_max.
+        All scalars; see DIAGNOSTIC_MINIMA for the ones where low is bad.
+        """
+        p = self.parameters(event)
+        tension_mod = p['tension_mod'].max()
+        fm, log_tension, previous_gain = [], [], None
+        for layer in p['layers']:
+            fm_bound = jnp.zeros(()) if previous_gain is None else \
+                previous_gain * jnp.abs(layer['tension_router']).sum(axis=0).max()
+            fm.append(fm_bound)
+            log_tension.append(layer['log_tension'].max() + tension_mod + fm_bound)
+            previous_gain = jnp.abs(layer['output_gain'])
+        layers = p['layers']
+        return dict(
+            fm_bound=jnp.stack(fm).max(),
+            log10_tension_bound=jnp.stack(log_tension).max(),
+            mass_min=jnp.stack([l['mass'].min() for l in layers]).min() * self.mass_coeff,
+            damping_max=jnp.stack([l['damping'].max() for l in layers]).max(),
+            output_gain_max=jnp.stack([jnp.abs(l['output_gain']) for l in layers]).max(),
+            log10_bow_tension_max=jnp.stack([l['bow_log_tension'].max() for l in layers]).max())
 
 
 def gamma_envelope(
@@ -1559,8 +1624,8 @@ class SirenGenerator(eqx.Module):
        The frequencies are learned in log space, in units of
        `pe_freq_scale`: the phase's gradient with respect to f is i, up to
        n_samples, so unscaled, these few parameters' gradients (norm ~600
-       at init) would dominate the global norm that the optimizer clips
-       (~180 for everything else).  At 0.1 that's ~60, and since Adam moves
+       at init) would dominate the global gradient norm (~180 for
+       everything else).  At 0.1 that's ~60, and since Adam moves
        each parameter ~lr per step whatever its gradient's scale, log f
        moves ~lr * 0.1 per step: at 1e-4, ~10k steps to cross the initial
        spacing between neighboring frequencies (~0.1).  As in
@@ -2655,6 +2720,23 @@ def build_parser(training: bool = True) -> argparse.ArgumentParser:
                         help='if given, the model is saved here (eqx.tree_serialise_leaves) every '
                              '--save-every steps; see gain_sweep.py')
     parser.add_argument('--save-every', type=int, default=500)
+    parser.add_argument('--checkpoint-dir', type=str, default='checkpoints/jax_ae',
+                        help='checkpoints (model and optimizer state, for --resume) go in a timestamped '
+                             'directory under this')
+    parser.add_argument('--checkpoint-every', type=int, default=1000,
+                        help='steps between checkpoints; <= 0 disables them')
+    parser.add_argument('--checkpoint-keep', type=int, default=5, help='how many recent checkpoints to keep')
+    parser.add_argument('--resume', type=str, default=None,
+                        help='a checkpoint (.eqx, from --checkpoint-dir) to restore the model, optimizer state '
+                             'and step from; the other arguments must build the same model')
+    parser.add_argument('--nan-dump-dir', type=str, default='nan_dumps/jax_ae',
+                        help='on a step with non-finite gradients, everything needed to replay it '
+                             '(see diagnose_jax_ae_nan.py) is written to a timestamped directory under this')
+    parser.add_argument('--max-nan-dumps', type=int, default=5,
+                        help='dump the first bad step of each streak, up to this many per run')
+    parser.add_argument('--max-bad-steps', type=int, default=100,
+                        help='stop after this many consecutive non-finite steps: skipped steps leave the '
+                             'model unchanged, so a long streak will not recover on its own')
     return parser
 
 
@@ -2774,9 +2856,104 @@ def build_model(args, model_key, generator_key) -> EventAutoencoder:
         attention_levels=args.attention_levels)
 
 
+# ---------------------------------------------------------------------------
+# training: skipping non-finite steps, monitoring, checkpoints
+
+# generator diagnostics (see ParallelGenerator.diagnostics) where low, not
+# high, is the warning sign: reduced over events by min, not max
+DIAGNOSTIC_MINIMA = ('mass_min',)
+
+
+def make_optimizer(args):
+    # no gradient clipping: per-element clipping (optax.clip) turned most
+    # updates into sign-only ones, gradients here being routinely >> 1
+    return optax.adam(args.lr)
+
+
+def tree_select(pred: jnp.ndarray, new, old):
+    """new where pred, else old, leaf by leaf (non-array leaves from new)"""
+    new_arrays, static = eqx.partition(new, eqx.is_array)
+    old_arrays, _ = eqx.partition(old, eqx.is_array)
+    return eqx.combine(jax.tree.map(lambda a, b: jnp.where(pred, a, b), new_arrays, old_arrays), static)
+
+
+def gradient_statistics(grads, names: list) -> dict:
+    """
+    Over the finite entries: the global L2 norm, the largest |g|, and which
+    leaf has the largest norm; and, per leaf, whether it's all finite.
+    `names`, if empty, is filled with the leaves' paths (at trace time).
+    """
+    flat, _ = jax.tree_util.tree_flatten_with_path(grads)
+    if not names:
+        names.extend(jax.tree_util.keystr(path) for path, _ in flat)
+    leaves = [g for _, g in flat]
+    leaf_finite = jnp.stack([jnp.all(jnp.isfinite(g)) for g in leaves])
+    clean = [jnp.where(jnp.isfinite(g), g, 0.).astype(jnp.float32) for g in leaves]
+    norms = jnp.stack([jnp.sqrt(jnp.sum(c ** 2)) for c in clean])
+    return dict(
+        leaf_finite=leaf_finite,
+        norm=jnp.sqrt(jnp.sum(norms ** 2)),
+        max=jnp.stack([jnp.max(jnp.abs(c)) for c in clean]).max(),
+        top=jnp.argmax(norms))
+
+
+def generator_diagnostics(generator, events: jnp.ndarray) -> dict:
+    """the generator's diagnostics, if it has any, reduced over (..., event_dim) events"""
+    if not hasattr(generator, 'diagnostics'):
+        return {}
+    d = jax.vmap(generator.diagnostics)(events.reshape(-1, events.shape[-1]))
+    return {k: v.min() if k in DIAGNOSTIC_MINIMA else v.max() for k, v in d.items()}
+
+
+def format_diagnostics(d: dict, generator) -> str:
+    """
+    one line; flags (!) a tension bound past the soft ceiling (where the
+    gradient fades), an FM bound over 5 decades, and a mass within 10x of
+    its floor
+    """
+    mass_floor = 1e-5 * getattr(generator, 'mass_coeff', 1.)
+    parts = []
+    for k, v in d.items():
+        v = float(v)
+        warn = (k == 'log10_tension_bound' and v > PARALLEL_LOG_TENSION_CEILING) \
+            or (k == 'fm_bound' and v > 5) \
+            or (k == 'mass_min' and v < 10 * mass_floor)
+        parts.append(f'{k} {v:.4g}{"!" if warn else ""}')
+    return '  '.join(parts)
+
+
+def save_checkpoint(stem: str, model, opt_state, meta: dict):
+    """
+    (model, opt_state) to stem.eqx, and meta (step, argv, ...) to stem.json.
+    Each is written to a temporary file and renamed into place, the .eqx
+    last, so an interrupted save never leaves a partial file, nor a .eqx
+    without its .json
+    """
+    os.makedirs(os.path.dirname(stem), exist_ok=True)
+    with open(stem + '.json.tmp', 'w') as f:
+        json.dump(meta, f, indent=2)
+    eqx.tree_serialise_leaves(stem + '.eqx.tmp', (model, opt_state))
+    os.replace(stem + '.json.tmp', stem + '.json')
+    os.replace(stem + '.eqx.tmp', stem + '.eqx')
+
+
+def load_checkpoint(path: str, model, opt_state):
+    """the inverse of save_checkpoint: model and opt_state are the (same-shaped) skeletons to fill"""
+    model, opt_state = eqx.tree_deserialise_leaves(path, (model, opt_state))
+    stem = path[:-len('.eqx')] if path.endswith('.eqx') else path
+    meta = {}
+    if os.path.exists(stem + '.json'):
+        with open(stem + '.json') as f:
+            meta = json.load(f)
+    return model, opt_state, meta
+
+
 def main():
     args = build_parser().parse_args()
     validate_args(args)
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    checkpoint_dir = os.path.join(args.checkpoint_dir, stamp)
+    dump_dir = os.path.join(args.nan_dump_dir, stamp)
 
     # SQLite, not LMDB: conjure's LmdbCollection is opened without locking and
     # shared, via fork, with serve_conjure's gunicorn workers, so a worker
@@ -2818,10 +2995,17 @@ def main():
     model_key, generator_key, random_key = jax.random.split(jax.random.key(args.seed), 3)
     model = build_model(args, model_key, generator_key)
 
-    optimizer = optax.apply_if_finite(
-        optax.chain(optax.clip(0.5), optax.adam(args.lr)),
-        max_consecutive_errors=100)
+    # non-finite steps are skipped in train_step itself, rather than by
+    # optax.apply_if_finite, which -- past its max_consecutive_errors --
+    # applies them anyway, poisoning the model
+    optimizer = make_optimizer(args)
     opt_state = optimizer.init(eqx.filter(model, eqx.is_array))
+
+    start_step = 0
+    if args.resume:
+        model, opt_state, meta = load_checkpoint(args.resume, model, opt_state)
+        start_step = meta.get('step', -1) + 1
+        print(f'resumed from {args.resume} at step {start_step}')
 
     compute_loss = make_compute_loss(args)
 
@@ -2841,12 +3025,51 @@ def main():
             frames, jnp.zeros(n), jnp.ones(n), events, jax.random.split(noise_key, n))
         return audio.sum(axis=0)
 
+    # the gradient leaves' names, filled in when train_step is traced
+    leaf_names = []
+
     @eqx.filter_jit
     def train_step(model, opt_state, batch, key):
+        """
+        One step, taken only if the loss and every gradient are finite (else
+        the model and optimizer state come back unchanged).  Also returns
+        gradient statistics and the generator's overflow diagnostics, for
+        the events the real decomposition chose.
+        """
         (loss, aux), grads = eqx.filter_value_and_grad(compute_loss, has_aux=True)(model, batch, key)
-        updates, opt_state = optimizer.update(grads, opt_state, eqx.filter(model, eqx.is_array))
-        model = eqx.apply_updates(model, updates)
-        return model, opt_state, loss, aux
+        stats = gradient_statistics(grads, leaf_names)
+        taken = jnp.all(stats['leaf_finite']) & jnp.isfinite(loss)
+        diagnostics = generator_diagnostics(model.generator, jax.lax.stop_gradient(aux['events']))
+        updates, new_opt_state = optimizer.update(grads, opt_state, eqx.filter(model, eqx.is_array))
+        model = tree_select(taken, eqx.apply_updates(model, updates), model)
+        opt_state = tree_select(taken, new_opt_state, opt_state)
+        return model, opt_state, loss, aux, taken, stats, diagnostics
+
+    def checkpoint(step):
+        stem = os.path.join(checkpoint_dir, f'step{step:08d}')
+        save_checkpoint(stem, model, opt_state, dict(step=step, argv=sys.argv[1:]))
+        save_checkpoint(os.path.join(checkpoint_dir, 'latest'), model, opt_state, dict(step=step, argv=sys.argv[1:]))
+        for old in sorted(glob.glob(os.path.join(checkpoint_dir, 'step*.eqx')))[:-args.checkpoint_keep]:
+            for path in (old, old[:-len('.eqx')] + '.json'):
+                if os.path.exists(path):
+                    os.remove(path)
+        print(f'checkpoint: {stem}.eqx')
+        return stem + '.eqx'
+
+    def dump(step, batch, key, loss, stats, diagnostics, last_good):
+        """everything diagnose_jax_ae_nan.py needs to replay the step exactly"""
+        path = os.path.join(dump_dir, f'step{step:08d}')
+        bad = [name for name, ok in zip(leaf_names, np.asarray(stats['leaf_finite'])) if not ok]
+        save_checkpoint(os.path.join(path, 'state'), model, opt_state, dict(
+            step=step,
+            argv=sys.argv[1:],
+            loss=float(loss),
+            bad_leaves=bad,
+            diagnostics={k: float(v) for k, v in diagnostics.items()},
+            last_good_diagnostics=last_good))
+        np.save(os.path.join(path, 'batch.npy'), np.asarray(batch))
+        np.save(os.path.join(path, 'key.npy'), np.asarray(jax.random.key_data(key)))
+        print(f'  dumped to {path}')
 
     def magnitude_error_db(error):
         """mean absolute log-magnitude error, from a fraction of the range, to decibels"""
@@ -2856,9 +3079,37 @@ def main():
 
     stream = batch_stream(args.mode, args.batch_size, args.n_samples, args.samplerate)
 
-    for i, batch in zip(itertools.count(), stream):
+    consecutive_bad, total_bad, n_dumps = 0, 0, 0
+    last_checkpoint, last_good = args.resume, None
+
+    for i, batch in zip(itertools.count(start_step), stream):
         random_key, step_key = jax.random.split(random_key)
-        model, opt_state, loss, aux = train_step(model, opt_state, batch, step_key)
+        model, opt_state, loss, aux, taken, stats, diagnostics = train_step(model, opt_state, batch, step_key)
+        diagnostics_line = (
+            f'  | |g| {float(stats["norm"]):.4g}  max g {float(stats["max"]):.4g}'
+            f'  top {leaf_names[int(stats["top"])]}  {format_diagnostics(diagnostics, model.generator)}')
+
+        if not bool(taken):
+            consecutive_bad += 1
+            total_bad += 1
+            n_bad = int((~np.asarray(stats['leaf_finite'])).sum())
+            print(f'{i} Warning: non-finite loss/gradients ({consecutive_bad} in a row, {total_bad} total), '
+                  f'skipping.  loss {float(loss):.4f}, {n_bad} of {len(leaf_names)} gradient leaves bad'
+                  + diagnostics_line)
+            if consecutive_bad == 1 and n_dumps < args.max_nan_dumps:
+                dump(i, batch, step_key, loss, stats, diagnostics, last_good)
+                n_dumps += 1
+            if consecutive_bad >= args.max_bad_steps:
+                raise SystemExit(
+                    f'{consecutive_bad} consecutive non-finite steps: the model has stopped changing, so this '
+                    f'will not recover on its own.  Last checkpoint: {last_checkpoint}; dumps in {dump_dir}')
+            continue
+
+        consecutive_bad = 0
+        last_good = {k: float(v) for k, v in diagnostics.items()}
+
+        if args.checkpoint_every > 0 and i > start_step and i % args.checkpoint_every == 0:
+            last_checkpoint = checkpoint(i)
 
         if args.save_path and i > 0 and i % args.save_every == 0:
             eqx.tree_serialise_leaves(args.save_path, model)
@@ -2902,7 +3153,7 @@ def main():
                 f'  magnitude error {magnitude_error_db(aux["magnitude_error"]):.1f} dB'
                 f'  event error {float(aux["event_error"]):.3f}')
 
-        print(line)
+        print(line + diagnostics_line)
 
 
 if __name__ == '__main__':

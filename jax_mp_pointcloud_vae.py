@@ -398,21 +398,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--mode', choices=['train', 'overfit'], default='train')
     parser.add_argument('--batch-size', type=int, default=4, help='ignored in overfit mode')
-    parser.add_argument('--n-samples', type=int, default=2 ** 15)
+    parser.add_argument('--n-samples', type=int, default=2 ** 17)
     parser.add_argument('--samplerate', type=int, default=22050)
 
     # --- matching pursuit (see jax_multiband_mp.py) ---
-    parser.add_argument('--min-band-size', type=int, default=512)
+    parser.add_argument('--min-band-size', type=int, default=2048)
     parser.add_argument('--atom-size', type=int, default=64)
     parser.add_argument('--n-atoms', type=int, default=1024)
     parser.add_argument('--n-steps', type=int, default=128, help='matching pursuit steps (and points) per band')
     parser.add_argument('--coeff-schedule', choices=list(COEFF_SCHEDULES), default='constant')
     parser.add_argument('--coeff-base', type=int, default=None)
     parser.add_argument('--coeff-growth', type=float, default=2.)
-    parser.add_argument('--coeff-sampling', choices=['uniform', 'magnitude', 'topk'], default='topk')
+    parser.add_argument('--coeff-sampling', choices=['uniform', 'magnitude', 'topk'], default='uniform')
     parser.add_argument('--n-positions', type=int, default=None)
     parser.add_argument('--selection', choices=['envelope', 'real'], default='envelope')
-    parser.add_argument('--dict-lr', type=float, default=1.0)
+    parser.add_argument('--dict-lr', type=float, default=0.25)
     parser.add_argument('--mp-steps', type=int, default=10000,
                         help='dictionary learning steps before VAE training (skipped if --dict-path exists)')
     parser.add_argument('--dict-path', type=str, default=None,
