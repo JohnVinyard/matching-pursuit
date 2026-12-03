@@ -1789,6 +1789,23 @@ def damped_harmonic_oscillator(
     return z
 
 
+def audio_rate_envelope(forces: torch.Tensor, control_rate: int) -> torch.Tensor:
+    """
+    (..., n_samples) audio-rate forces (sparse strikes) -> the envelope noise
+    and bow are driven by: each strike spread into a triangle of half-width
+    control_rate samples, peak 1 x its force, centred on it -- the same
+    shape (and peak) as a single control-frame force, linearly interpolated,
+    but movable continuously.  A circular convolution on a 2x buffer, so
+    nothing wraps into the segment.
+    """
+    n = forces.shape[-1]
+    lags = torch.arange(2 * n, device=forces.device, dtype=forces.dtype)
+    lags = torch.minimum(lags, 2 * n - lags)          # circular distance from 0
+    kernel = torch.clamp(1 - lags / control_rate, min=0)
+    spec = torch.fft.rfft(F.pad(forces, (0, n)), dim=-1) * torch.fft.rfft(kernel)
+    return torch.fft.irfft(spec, n=2 * n, dim=-1)[..., :n]
+
+
 def sample_rate_oscillator(
         hyper: HyperParameters,
         static: StaticTensors,
@@ -1842,24 +1859,31 @@ def sample_rate_oscillator(
     control_rate = n // hyper.n_frames
     dt = static.time[1] - static.time[0]
 
-    strike = impulse_excitation(forces, n)
+    # forces may also arrive already at audio rate, (batch, nodes, n_samples)
+    # (parallel_cont.py's events, struck at continuous positions): then
+    # they are the strikes themselves, and noise and bow are driven by them
+    # smoothed into the envelope a one-frame force would have (see
+    # audio_rate_envelope)
+    audio_rate = forces.shape[-1] == n
+    strike = forces if audio_rate else impulse_excitation(forces, n)
     if excitation_mix is None:
         drive = strike
     else:
+        envelope = audio_rate_envelope(forces, control_rate) if audio_rate else forces
         # a strike puts force ** 2 of energy into a frame; unit-variance
         # noise under the same (interpolated) force puts ~control_rate *
         # force ** 2, and a unit sawtooth (variance 1/3) a third of that.
         # Scale both down to the strike's, so excitation_mix's weights
         # compare like-for-like (as jax_ae.ParallelGenerator.excitation does)
         sustain_scale = 1 / math.sqrt(control_rate)
-        breath = noise_excitation(forces, n) * sustain_scale
+        breath = noise_excitation(envelope, n) * sustain_scale
         # the bow's frequency, in the same units as the nodes' (radians per
         # synthetic time unit, uncapped by mass), to cycles per sample.
         # sawtooth_excitation integrates phase (in float64) and caps the
         # rate at Nyquist; passing sample_rate=1 means "per sample"
         bow_cycles = torch.sqrt(bow_tension) * dt / (2 * math.pi)
         bow_cycles = bow_cycles.expand(*forces.shape[:2], 1)
-        bow = sawtooth_excitation(forces, bow_cycles, sample_rate=1, n=n) * (math.sqrt(3) * sustain_scale)
+        bow = sawtooth_excitation(envelope, bow_cycles, sample_rate=1, n=n) * (math.sqrt(3) * sustain_scale)
         drive = torch.einsum(
             'bctm,bcm->bct', torch.stack([strike, breath, bow], dim=-1), excitation_mix)
     drive = drive / mass

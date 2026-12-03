@@ -3,70 +3,89 @@
 directly-optimized damped-harmonic-oscillator layers fit to one real clip),
 but the force control signal is no longer a directly-optimized raster
 (LayerController.forces, abs/relu/top-k sparsified). Instead it is *rendered*
-from a small set of learned, positioned gesture "atoms":
+from a tree of positioned events, after `jax_hierarchical.py`'s decoder (with
+no encoder: every parameter is optimized directly, as in overfit_direct):
 
-  * each atom is a (n_nodes, gesture_frames) patch -- it spans every node of
-    the control plane, but only GESTURE_FRACTION (1/8 by default) of its
-    duration -- passed through a relu, so cells training pushes negative
-    are exactly zero.
-  * each atom is placed by a coarse distribution over n_coarse evenly
-    spaced start positions, COARSE_STEP_SAMPLES apart (by default one
-    512-sample control frame, matching parallel.py's raster -- independent
-    of the gesture's length), followed by a fine shift of up to +/- one
-    coarse step, so the fine move can always reach (and overlap) the
-    neighbouring coarse positions rather than saturating at a bin edge.
-    The positions start front_pad (~gesture_frames) frames *before* the
-    segment: atoms are rendered whole on a front-padded plane, then
-    truncated, so the start of the segment can be reached by any part of an
-    atom, not just its head -- as the end of the segment already could.
-    The fine shift is a linear-interpolation fractional delay: a shift of
-    i + a frames (integer i, 0 <= a < 1) is (1 - a) * (atom delayed i) +
-    a * (atom delayed i + 1) -- a cross-fade between neighbouring frames,
-    local, exactly mass-preserving and never negative. (A band-limited
-    fft_shift was tried first: on a hard-edged atom a half-frame shift rang
-    across the whole plane, and the relu'd ripple added ~6% force and moved
-    the atom's centre ~1 frame the wrong way.)
-  * placed atoms are summed and relu'd once more (only trims float error:
-    every term above is already non-negative).
+  * the tree has N_LEVELS levels of BRANCHING children each, so
+    BRANCHING ** N_LEVELS leaves (2 ** 7 = 128 by default).
+  * every node has one scalar time position, refining its parent's, as in
+    jax_hierarchical.py (positions are fractions of the segment, onsets):
 
-Coarse and fine placement happen in one frequency-domain product:
-rfft(atom) * rfft(coarse weights as an impulse train) * ((1 - a) * ramp(i)
-+ a * ramp(i + 1)), ramp(d) being the phase ramp of an exact d-frame delay,
-on a buffer 2x the plane's length so nothing wraps around.
+        level 1    absolute: sigmoid(.), in [0, 1]
+        level l    parent + SHIFT_DECAY ** (l - 1) * tanh(.), i.e. +- 0.5,
+                   then +- 0.25 ... with SHIFT_DECAY = 0.5
 
-The coarse distribution (--coarse, see COARSE_MODE):
-  'sparsemax' (default) -- sparsemax(logits / tau), tau annealed
-      geometrically from TAU_START to TAU_END over ANNEAL_ITERS. Dense
-      (~uniform) at the start, so every position gets gradient, and
-      contracting to an exact one-hot by the end -- no auxiliary loss to
-      balance, no sampling noise, and the force plane it renders really is
-      sparse (no 1e-4 "ghost" copies at every other position, which the DHO
-      would still integrate and ring with).
-  'gumbel' -- straight-through Gumbel-softmax under the same tau schedule:
-      always one hard position in the forward pass, soft gradient.
-  'softmax' -- softmax(logits / tau) plus ENTROPY_COEFF * the mean entropy
-      of the distributions as a confidence loss.
+    so the coarse levels move whole groups of events and each deeper level
+    can only nudge its subtree by less.  At init the positions tile the
+    segment evenly (a balanced BRANCHING-ary split of time).
+  * each leaf is one event: a single vector the size of the control plane
+    (n_nodes forces, one per oscillator), relu'd, struck at the leaf's
+    position.  A leaf placed outside the segment is silent.
+  * events are struck at audio rate, at their exact (fractional) sample
+    positions, not on the 512-sample control grid: the force "plane" is
+    (n_nodes, n_samples), which parallel.sample_rate_oscillator takes
+    directly as strikes (and, for the noise/bow excitations, smoothed into
+    the envelope a one-frame force would have, audio_rate_envelope).  So
+    this needs --integrator sample_rate (parallel.py's default).  Each
+    strike is a unit-area gaussian pulse STRIKE_WIDTH samples wide (std),
+    placed by fft_shift (a phase ramp per leaf, on a 2x buffer, phase
+    reduced mod 1 in float64): moving it is an exact translation, so its
+    gradient is exact.
+
+Why audio rate, and why a pulse (all measured with one event and a copy of
+it 2-60 frames away as the target; "right-way" = the position's gradient
+points toward the copy, out of 24 cases):
+
+  * on the control grid, a position between frames is two part-strength
+    strikes 512 samples apart, which partly cancel in each resonator: a
+    split event loses 7-30% of its spectrogram mass, the L1 rewards that
+    while it doesn't overlap the target, and every half frame becomes a
+    false minimum ~50x deeper than the slope toward the target.  No
+    gradient estimator through the grid did better than 13-19/24.
+  * at audio rate with a full-band impulse: 20/24.  The derivative is
+    exact (finite differences converge to it), but layer 1's output
+    frequency-modulates layer 2 through 10 ** x and sqrt at audio rate,
+    which aliases the impulse's near-Nyquist content, so the loss ripples
+    within every sample, ~0.025 steep against a ~0.005 trend.  Smoothing
+    the strike to a 1-sample gaussian removes most of that: 23/24.
+  * --excitation learned (the noise/bow mix): 13/24 at any strike width.
+    The noise and the bow's sawtooth are fixed in time while the event's
+    envelope slides over them, so moving an event re-samples a different
+    stretch of noise: the loss changes by ~1e-2 within a single sample.
+    Hence --excitation impulse is this script's default; making noise and
+    bow translate with their events would need per-event drives.
+
+An event rings for a long time, so across whole-frame moves even the
+unblurred loss (--blur none) slopes toward a distant target; the blur makes
+that slope ~5-10x steeper.
+
+The loss:
+
+Loss (blur_loss): the L1 between the reconstruction's and the target's mel
+spectrograms at several scales, as in jax_hierarchical.py: the spectrogram
+itself, then gaussian blurs with std 1, 2, 4 ... frames (up to a quarter of
+the frames) and, with --blur both, 1, 2, 4 ... mel bands (up to a quarter of
+the bands), zero-padded at the ends and rescaled back to the unblurred total
+(mass-preserving, so moving energy off the edges isn't rewarded).  Each
+level's L1 is divided by the target's at that level, and the levels are
+averaged.  A misplaced event still overlaps its target once both are blurred
+enough, so its position gets a gradient toward it.
 
 Everything downstream of the force plane -- the layers, damp_mod/
 tension_mod (still rasters, as in parallel.py), reverb, the share export --
 is parallel.py's own code, imported rather than copied, so it can't drift.
-The loss starts as a plain MAE between mel spectrograms (mel_loss).
+The `random` monitor is also parallel.py's: a random raster of a few events.
 
---prefix-loss adds nested dropout (Rippel et al. 2014) over the atoms: each
-step also renders only atoms 0..k-1, k random (PREFIX_DIST), and adds that
-prefix's mel_loss to the full render's. Atom 0 is in every prefix, atom 1 in
-all but k=1, ..., so the index becomes an importance order -- atom 0 explains
-the most it can alone, atom 1 the most of what's left, and so on -- a soft
-analogue of matching pursuit's greedy order. Each prefix is a full re-run of
-the (stateful) instrument driven by just those atoms, so nothing ever has to
-be subtracted. The damp_mod/tension_mod rasters stay on in every prefix.
+The previous version of this file (sparsemax-placed gesture atoms, with the
+nested-dropout prefix loss) is commit 00db078.
 """
 import math
-from argparse import ArgumentParser
+from argparse import ArgumentParser, BooleanOptionalAction
 from random import randint
 from typing import List, Union
 from urllib.parse import quote
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 from torch import nn
@@ -82,93 +101,38 @@ from util import device
 from util.overfit import overfit_model
 
 
-# the fraction of the control plane's duration each gesture atom spans (it
-# always spans every node)
-GESTURE_FRACTION = 1 / 8
-N_ATOMS = 64
-# coarse placement resolution, in samples: a whole number of control frames
-# (512 at CONTROL_RATE = 512 -> a position every frame, 256 positions over
-# 2 ** 17 samples)
-COARSE_STEP_SAMPLES = 512
-
-COARSE_MODES = ('sparsemax', 'gumbel', 'softmax')
-COARSE_MODE = 'sparsemax'
-
-# temperature schedule for the coarse distribution: geometric, from
-# TAU_START at iteration 0 to TAU_END at ANNEAL_ITERS, then held there.
-# The logits start within 0.25 / n_coarse of each other (see
-# GestureController's coarse_logits init), so at TAU_START = 1 sparsemax is
-# ~uniform over every position; by TAU_END = 0.01 logit gaps of ~0.01 decide
-# the support, and Adam at 1e-3 opens gaps of ~0.1 within a few hundred steps
-TAU_START = 1.
-TAU_END = 0.01
-ANNEAL_ITERS = 3000
-
-# 'softmax' mode only: weight on the mean (nats) entropy of the coarse
-# distributions, against mel_loss's mean absolute error
-ENTROPY_COEFF = 1e-3
-
-# optional L1 on the (relu'd) atoms, to push them toward sparser patches; 0
-# leaves the relu as the only sparsifier
-ATOM_SPARSITY_COEFF = 0.
-
-# see the module docstring.  PREFIX_DIST: 'uniform' over k in 1..n_atoms,
-# or 'geometric' (P(k) ~ (1 - PREFIX_GEOMETRIC_P) ** (k - 1), truncated at
-# n_atoms), which leans on the first few atoms, closer to strict greedy
-PREFIX_LOSS = False
-PREFIX_DISTS = ('uniform', 'geometric')
-PREFIX_DIST = 'uniform'
-PREFIX_GEOMETRIC_P = 0.25
+BRANCHING = 2
+# BRANCHING ** N_LEVELS leaves (events)
+N_LEVELS = 7
+# level l's shift range, l >= 2: +- SHIFT_DECAY ** (l - 1) of the segment
+SHIFT_DECAY = 0.5
+# each event's strike: a unit-area gaussian pulse of this std, in samples,
+# rather than a full-band impulse (see the module docstring)
+STRIKE_WIDTH = 1.0
+# this script's default excitation (see the module docstring); 'learned'
+# means parallel.py's learned mix
+EXCITATION = 'learned'
 
 # random_forward: the range of the random factor each random event's
-# amplitude is scaled by (1 = the learned gestures' peak force).  The floor
+# amplitude is scaled by (1 = the learned events' peak force).  The floor
 # keeps every event audible
 RANDOM_EVENT_AMPLITUDE = (0.1, 1.0)
 
-# mel_loss
+# mel spectrogram
 N_MELS = 128
 MEL_WINDOW = 2048
 MEL_STEP = 256
 SAMPLERATE = 22050
 
+# blur_loss: which axes the levels blur ('both', 'time', 'freq', 'none'),
+# and whether each blurred level is rescaled to the unblurred total
+BLUR = 'both'
+MASS_PRESERVING = True
+
 CONTROL_RATE = 512
 N_SAMPLES = 2 ** 17
 N_LAYERS = 2
 PORT = 9997
-
-
-def sparsemax(z: torch.Tensor, dim: int = -1) -> torch.Tensor:
-    """
-    Martins & Astudillo (2016): the Euclidean projection of `z` onto the
-    probability simplex -- like softmax, but exactly zero outside a support
-    set, and piecewise linear (so its Jacobian is zero on a vertex: a
-    one-hot distribution no longer moves)
-    """
-    z_sorted, _ = torch.sort(z, dim=dim, descending=True)
-    cumsum = torch.cumsum(z_sorted, dim=dim)
-    k = torch.arange(1, z.shape[dim] + 1, device=z.device, dtype=z.dtype)
-    shape = [1] * z.dim()
-    shape[dim] = -1
-    k = k.view(shape)
-    support = (1 + k * z_sorted) > cumsum
-    k_z = support.sum(dim=dim, keepdim=True)
-    threshold = (torch.gather(cumsum, dim, k_z - 1) - 1) / k_z.to(z.dtype)
-    return torch.clamp(z - threshold, min=0)
-
-
-def coarse_distribution(logits: torch.Tensor, tau: float, mode: str) -> torch.Tensor:
-    if mode == 'sparsemax':
-        return sparsemax(logits / tau, dim=-1)
-    if mode == 'gumbel':
-        return F.gumbel_softmax(logits, tau=tau, hard=True, dim=-1)
-    if mode == 'softmax':
-        return torch.softmax(logits / tau, dim=-1)
-    raise ValueError(f'unknown coarse mode {mode}')
-
-
-def entropy(p: torch.Tensor) -> torch.Tensor:
-    """mean entropy (nats) of the distributions along the last axis"""
-    return -(p * torch.log(p + 1e-12)).sum(dim=-1).mean()
 
 
 def mel_filterbank(
@@ -193,18 +157,86 @@ _MEL_FB = mel_filterbank(MEL_WINDOW, N_MELS, SAMPLERATE).to(device)
 
 
 def mel_spectrogram(x: torch.Tensor) -> torch.Tensor:
+    """(1, 1, n_samples) -> (frames, mels)"""
     spec = P.stft(x, MEL_WINDOW, MEL_STEP, pad=True)
-    return spec @ _MEL_FB
+    return (spec @ _MEL_FB)[0, 0]
 
 
-def mel_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return torch.abs(mel_spectrogram(a) - mel_spectrogram(b)).mean()
+def gaussian_blur(x: torch.Tensor, std: float, dim: int) -> torch.Tensor:
+    """
+    a gaussian blur of `x` along `dim`, zero-padded at the ends (a direct
+    convolution, truncated at 3 std)
+    """
+    radius = int(math.ceil(3 * std))
+    t = torch.arange(-radius, radius + 1, device=x.device, dtype=x.dtype)
+    kernel = torch.exp(-0.5 * (t / std) ** 2)
+    kernel = kernel / kernel.sum()
+    moved = x.movedim(dim, -1)
+    shape = moved.shape
+    y = F.conv1d(moved.reshape(-1, 1, shape[-1]), kernel.view(1, 1, -1), padding=radius)
+    return y.reshape(shape).movedim(-1, dim)
 
 
-class GestureController(P.LayerController):
+def blur_levels(grid: torch.Tensor, blur: str = None, mass_preserving: bool = None) -> List[torch.Tensor]:
+    """
+    grid: (frames, features).  The grid, then gaussian blurs with std 1, 2,
+    4 ... along time (up to a quarter of the frames) and/or features (up to a
+    quarter of them), each axis's std capped separately (jax_hierarchical.
+    blur_levels)
+    """
+    blur = BLUR if blur is None else blur
+    mass_preserving = MASS_PRESERVING if mass_preserving is None else mass_preserving
+    n_frames, n_features = grid.shape
+    n_time = int(np.log2(n_frames)) - 1 if blur in ('both', 'time') else 0
+    n_freq = int(np.log2(n_features)) - 1 if blur in ('both', 'freq') else 0
+    total = grid.sum()
+    levels = [grid]
+    for i in range(max(n_time, n_freq)):
+        y = grid
+        if n_time:
+            y = gaussian_blur(y, 2.0 ** min(i, n_time - 1), 0)
+        if n_freq:
+            y = gaussian_blur(y, 2.0 ** min(i, n_freq - 1), 1)
+        if mass_preserving:
+            y = y * (total / (y.sum() + 1e-12))
+        levels.append(y)
+    return levels
+
+
+def blur_level_losses(target: torch.Tensor, recon: torch.Tensor) -> torch.Tensor:
+    """(n_levels,): each level's mel L1, relative to the target's"""
+    t = blur_levels(mel_spectrogram(target))
+    r = blur_levels(mel_spectrogram(recon))
+    return torch.stack([torch.abs(a - b).sum() / (torch.abs(b).sum() + 1e-8) for a, b in zip(r, t)])
+
+
+def blur_loss(target: torch.Tensor, recon: torch.Tensor) -> torch.Tensor:
+    return blur_level_losses(target, recon).mean()
+
+
+def initial_shift_biases(n_levels: int, branching: int, decay: float) -> List[np.ndarray]:
+    """
+    jax_hierarchical.initial_shift_biases: raw shifts for each level so that,
+    at init, the leaves tile the segment -- child k of a node at level l
+    (0-based) sits at its parent's position + ((k + 0.5) / K - 0.5) * K ** -l
+    (level 0: the cells' centres themselves)
+    """
+    k = np.arange(branching)
+    biases = []
+    for level in range(n_levels):
+        if level == 0:
+            p = (k + 0.5) / branching
+            biases.append(np.log(p / (1 - p)))
+        else:
+            offset = ((k + 0.5) / branching - 0.5) * branching ** -level
+            biases.append(np.arctanh(np.clip(offset / decay ** level, -0.99, 0.99)))
+    return biases
+
+
+class TreeController(P.LayerController):
     """
     P.LayerController, with its directly-optimized force raster replaced by
-    N_ATOMS positioned gesture atoms (see the module docstring)
+    a tree of positioned event vectors (see the module docstring)
     """
 
     def __init__(
@@ -213,10 +245,10 @@ class GestureController(P.LayerController):
             n_nodes: int,
             n_samples: int,
             control_rate: int,
-            n_atoms: int = N_ATOMS,
-            gesture_fraction: float = GESTURE_FRACTION,
-            coarse_step_samples: int = COARSE_STEP_SAMPLES,
-            coarse_mode: str = COARSE_MODE):
+            branching: int = BRANCHING,
+            n_levels: int = N_LEVELS,
+            shift_decay: float = SHIFT_DECAY,
+            strike_width: float = STRIKE_WIDTH):
 
         super().__init__(
             n_layers=n_layers,
@@ -227,86 +259,64 @@ class GestureController(P.LayerController):
         # the raster this class replaces
         del self.forces
 
-        n = self.n_frames
-        self.n_atoms = n_atoms
-        self.gesture_frames = max(1, int(round(n * gesture_fraction)))
-        assert coarse_step_samples % control_rate == 0 and coarse_step_samples >= control_rate, \
-            f'the coarse step ({coarse_step_samples}) must be a whole number of {control_rate}-sample control frames'
-        # in control frames
-        self.coarse_step = coarse_step_samples // control_rate
-        # front padding, in frames: coarse positions start this far before
-        # the segment, so an atom can begin before it and be heard only from
-        # its tail on (rendered whole, then truncated). Rounded up to a whole
-        # number of coarse steps so frame 0 stays on the grid
-        self.front_pad = math.ceil((self.gesture_frames - 1) / self.coarse_step) * self.coarse_step
-        # starts at -front_pad, -front_pad + step, ..., up to < n
-        self.n_coarse = (self.front_pad + n) // self.coarse_step
-        # the render buffer: 2x the padded plane, so a fine shift past
-        # either end (or an atom running off the end) never wraps into it
-        self.buffer_frames = 2 * (self.front_pad + n)
-        self.coarse_mode = coarse_mode
-        self.tau = TAU_START
+        self.branching = branching
+        self.n_levels = n_levels
+        self.shift_decay = shift_decay
+        self.strike_width = strike_width
+        self.n_leaves = branching ** n_levels
+
+        # level l (0-based) has branching ** (l + 1) nodes; node j's parent
+        # (at level l - 1) is j // branching
+        self.shifts = nn.ParameterList([
+            nn.Parameter(torch.from_numpy(np.tile(bias, branching ** level)).float())
+            for level, bias in enumerate(initial_shift_biases(n_levels, branching, shift_decay))])
 
         # mostly positive at init (~75% of cells alive), so the relu has
-        # something to carve away rather than starting half dead; ~the level
-        # of parallel.py's materialized forces once blended over positions
-        self.atoms = nn.Parameter(torch.zeros(
-            n_atoms, n_nodes, self.gesture_frames).uniform_(-0.005, 0.015))
-        # spread well inside sparsemax's 1 / n_coarse support margin, so at
-        # TAU_START = 1 every position starts in the support (~uniform)
-        spread = 0.25 / self.n_coarse
-        self.coarse_logits = nn.Parameter(torch.zeros(
-            n_atoms, self.n_coarse).uniform_(-spread, spread))
-        # in units of coarse_step (fine shift = coarse_step * tanh(.))
-        self.fine = nn.Parameter(torch.zeros(n_atoms).uniform_(-0.01, 0.01))
+        # something to carve away rather than starting half dead
+        self.leaves = nn.Parameter(torch.zeros(
+            self.n_leaves, n_nodes).uniform_(-0.005, 0.015))
 
-        # (n_coarse, buffer_frames): row k is an impulse at coarse position k,
-        # i.e. segment frame k * coarse_step - front_pad
-        placement = torch.zeros(self.n_coarse, self.buffer_frames)
-        placement[torch.arange(self.n_coarse), torch.arange(self.n_coarse) * self.coarse_step] = 1
-        self.register_buffer('placement', placement)
-        self.register_buffer('freqs', torch.fft.rfftfreq(self.buffer_frames))
+    def tree_positions(self) -> List[torch.Tensor]:
+        """every level's node positions (onsets, as fractions of the segment), root-most first"""
+        per_level = []
+        positions = None
+        for level, raw in enumerate(self.shifts):
+            if level == 0:
+                positions = torch.sigmoid(raw)
+            else:
+                positions = positions.repeat_interleave(self.branching) \
+                    + self.shift_decay ** level * torch.tanh(raw)
+            per_level.append(positions)
+        return per_level
 
-    def coarse(self) -> torch.Tensor:
-        """(n_atoms, n_coarse) placement weights"""
-        return coarse_distribution(self.coarse_logits, self.tau, self.coarse_mode)
-
-    def fine_shift(self) -> torch.Tensor:
-        """(n_atoms,) fine shift, in control frames"""
-        return self.coarse_step * torch.tanh(self.fine)
-
-    def render(
-            self,
-            coarse: torch.Tensor,
-            fine_shift: torch.Tensor,
-            n_active: int = None) -> torch.Tensor:
+    def render(self, positions: torch.Tensor) -> torch.Tensor:
         """
-        coarse: (n_atoms, n_coarse) weights, fine_shift: (n_atoms,) frames
-        -> (1, n_nodes, n_frames) forces.  n_active: only atoms
-        0..n_active-1 are rendered (the prefix loss)
+        positions: (n_leaves,) onsets as fractions of the segment ->
+        (1, n_nodes, n_samples) audio-rate forces: each leaf's (relu'd)
+        vector as a band-limited impulse at its exact (fractional) sample
+        position -- fft_shift, as one phase ramp per leaf, on a 2x buffer so
+        nothing wraps into the segment.  Leaves more than half a segment
+        outside it are dropped (silent either way).
         """
-        n = self.n_frames
-        atoms = torch.relu(self.atoms)
-        if n_active is not None:
-            coarse = coarse[:n_active]
-            fine_shift = fine_shift[:n_active]
-            atoms = atoms[:n_active]
-        atoms = F.pad(atoms, (0, self.buffer_frames - self.gesture_frames))
-        train = coarse @ self.placement
+        n = self.n_samples
+        length = 2 * n
+        s = positions * n
+        keep = ((s >= -n / 2) & (s < 1.5 * n)).to(positions.dtype).detach()
+        amps = torch.relu(self.leaves) * keep[:, None]               # (leaves, nodes)
 
-        # linear-interpolation fractional delay: a cross-fade of the exact
-        # integer delays either side of fine_shift (gradient through `a`)
-        whole = torch.floor(fine_shift).detach()
-        a = (fine_shift - whole)[:, None]
-        w = -2j * math.pi * self.freqs[None, :]
-        phase = (1 - a) * torch.exp(w * whole[:, None]) + a * torch.exp(w * (whole[:, None] + 1))
-        spec = torch.fft.rfft(atoms, dim=-1) \
-            * (torch.fft.rfft(train, dim=-1) * phase)[:, None, :]
-        placed = torch.fft.irfft(spec, n=self.buffer_frames, dim=-1)
-        # truncate to the segment
-        placed = placed[..., self.front_pad:self.front_pad + n]
+        # the phase ramp, k * s / length cycles, reduced mod 1 in float64:
+        # k * s reaches ~1e10, far past float32's 24 bits
+        k = torch.arange(n + 1, device=s.device, dtype=torch.float64)
+        cycles = torch.remainder(k[None, :] * s.double()[:, None] / length, 1.).to(positions.dtype)
+        ramps = torch.polar(torch.ones_like(cycles), -2 * math.pi * cycles)   # (leaves, bins)
+        if self.strike_width > 0:
+            # a unit-area gaussian pulse rather than a full-band impulse
+            pulse = torch.exp(-0.5 * (2 * math.pi * k.to(positions.dtype) / length * self.strike_width) ** 2)
+            ramps = ramps * pulse[None, :]
 
-        return torch.relu(placed.sum(dim=0, keepdim=True))
+        spec = amps.T.to(ramps.dtype) @ ramps                          # (nodes, bins)
+        forces = torch.fft.irfft(spec, n=length, dim=-1)[..., :n]
+        return forces[None]
 
     def materialize_forces(
             self,
@@ -314,13 +324,13 @@ class GestureController(P.LayerController):
             do_upsample: bool = True,
             n_to_keep: int = None) -> torch.Tensor:
         """
-        the rendered gestures, or `forces` as-is when given (it is already
-        a force plane, see random_forward). Same signature as the parent's,
-        so P.encode_share_state_bytes keeps working.
+        the rendered tree, or `forces` as-is when given (it is already a
+        force plane, see random_forward). Same signature as the parent's, so
+        P.encode_share_state_bytes keeps working.
         """
         if forces is not None:
             return forces
-        return self.render(self.coarse(), self.fine_shift())
+        return self.render(self.tree_positions()[-1])
 
     def forward(
             self,
@@ -328,6 +338,10 @@ class GestureController(P.LayerController):
             forces: torch.Tensor = None,
             n_to_keep: int = None):
         if forces is None:
+            # the events are audio rate, which only the sample-rate
+            # oscillator takes (`sequential` integrates control frames)
+            if P.INTEGRATOR != 'sample_rate':
+                raise ValueError('the audio-rate event drive needs --integrator sample_rate')
             forces = self.materialize_forces()
         return super().forward(sum_output=sum_output, forces=forces)
 
@@ -337,11 +351,11 @@ class GestureController(P.LayerController):
         random_forward): a random raster, top-n_to_keep sparsified, then
         materialized exactly as parallel.py materializes its learned forces
         (abs, minus the mean, relu, sparsify). Two differences, both about
-        level: it draws up to the max of the rendered gestures (parallel.py
+        level: it draws up to the max of the rendered events (parallel.py
         uses its raw force parameter, which doesn't exist here), and it
         doesn't square the draw (parallel.py does, which put its random
         events ~100x below the learned forces) -- so the random events hit
-        about as hard as the learned gestures' peaks, and the `random` audio
+        about as hard as the learned events' peaks, and the `random` audio
         drives the instrument in the same regime (saturation, FM) training
         does. Each kept event's amplitude is then scaled by a random
         factor in RANDOM_EVENT_AMPLITUDE (the top few of ~4k uniform draws
@@ -351,7 +365,7 @@ class GestureController(P.LayerController):
         """
         n_to_keep = n_to_keep or randint(4, 16)
         scale = self.materialize_forces().max().item()
-        f = torch.zeros(1, self.n_nodes, self.n_frames, device=self.atoms.device).uniform_(0, scale)
+        f = torch.zeros(1, self.n_nodes, self.n_frames, device=self.leaves.device).uniform_(0, scale)
         f = sparsify(f, n_to_keep=n_to_keep)
         f = P.LayerController.materialize_forces(self, f, n_to_keep=n_to_keep)
         f = f * torch.zeros_like(f).uniform_(*RANDOM_EVENT_AMPLITUDE)
@@ -360,57 +374,57 @@ class GestureController(P.LayerController):
     @property
     def total_params(self):
         return super().total_params \
-            + self.atoms.numel() + self.coarse_logits.numel() + self.fine.numel()
+            + self.leaves.numel() + sum(s.numel() for s in self.shifts)
 
 
-def sample_prefix_length(n_atoms: int) -> int:
-    if PREFIX_DIST == 'uniform':
-        return randint(1, n_atoms)
-    if PREFIX_DIST == 'geometric':
-        k = torch.arange(n_atoms, dtype=torch.float32)
-        probs = (1 - PREFIX_GEOMETRIC_P) ** k
-        return int(torch.multinomial(probs / probs.sum(), 1).item()) + 1
-    raise ValueError(f'unknown prefix distribution {PREFIX_DIST}')
+def positions_image(per_level: List[torch.Tensor], n_frames: int) -> torch.Tensor:
+    """
+    (n_levels, n_frames): for each level, how many of its nodes start in
+    each frame, relative to that level's busiest frame
+    """
+    rows = []
+    for p in per_level:
+        frames = torch.floor(p * n_frames).long()
+        frames = frames[(frames >= 0) & (frames < n_frames)]
+        row = torch.bincount(frames, minlength=n_frames).float()
+        rows.append(row / (row.max() + 1e-12))
+    return torch.stack(rows)
 
 
-def tau_at(iteration: int) -> float:
-    t = min(1., iteration / max(1, ANNEAL_ITERS))
-    return TAU_START * (TAU_END / TAU_START) ** t
-
-
-def overfit_cont(
+def overfit_tree(
         n_nodes: int,
         n_samples: int,
         n_layers: int,
-        n_atoms: int,
-        gesture_fraction: float,
-        coarse_step_samples: int,
-        coarse_mode: str,
+        branching: int,
+        n_levels: int,
+        shift_decay: float,
+        strike_width: float = STRIKE_WIDTH,
         share_html: bool = False,
         share_bucket: Union[str, None] = P.SHARE_S3_BUCKET):
 
-    controller = GestureController(
+    controller = TreeController(
         n_layers=n_layers,
         n_nodes=n_nodes,
         n_samples=n_samples,
         control_rate=CONTROL_RATE,
-        n_atoms=n_atoms,
-        gesture_fraction=gesture_fraction,
-        coarse_step_samples=coarse_step_samples,
-        coarse_mode=coarse_mode,
+        branching=branching,
+        n_levels=n_levels,
+        shift_decay=shift_decay,
+        strike_width=strike_width,
     ).to(device)
 
     print(
-        f'{n_atoms} atoms of {n_nodes} x {controller.gesture_frames} frames, '
-        f'{controller.n_coarse} coarse positions every {controller.coarse_step} frames '
-        f'(from frame {-controller.front_pad}), '
-        f'coarse={coarse_mode}')
+        f'{controller.n_leaves} events ({n_levels} levels x branching {branching}), '
+        f'each a vector of {n_nodes} forces, struck at audio rate (gaussian std {strike_width} samples); '
+        f'excitation {P.FIXED_EXCITATION or "learned"}; blur {BLUR}')
 
     share_uploader = P.ShareUploader(share_bucket) if share_bucket else None
 
     def logger_factory(collection):
-        frce, dmod, tmod, crse, atms = conjure.loggers(
-            ['forces', 'dampmod', 'tensionmod', 'coarse', 'atoms'],
+        # (no name may be a prefix of another, including overfit_model's
+        # 'target' and 'recon')
+        frce, dmod, tmod, pos, lvs = conjure.loggers(
+            ['forces', 'dampmod', 'tensionmod', 'positions', 'leaves'],
             SupportedContentType.Spectrogram.value,
             lambda x: x.data.cpu().numpy()[0],
             collection,
@@ -425,60 +439,42 @@ def overfit_cont(
             IdentitySerializer(),
             IdentityDeserializer())
 
-        # the last prefix (atoms 0..k-1) the prefix loss rendered
-        pre, = conjure.loggers(
-            ['prefix'],
-            SupportedContentType.Audio.value,
-            encode_audio,
-            collection,
-            IdentitySerializer(),
-            IdentityDeserializer())
-
-        return [frce, dmod, tmod, crse, atms, rnd, pre]
-
-    # (k, prefix recon) from the latest model_eval, for the hook to log
-    last_prefix = None
+        return [frce, dmod, tmod, pos, lvs, rnd]
 
     def training_loop_hook(
             iteration: int,
             loggers: List[conjure.Conjure],
-            model: GestureController,
+            model: TreeController,
             optim: Optimizer,
             target: torch.Tensor):
 
-        frce_logger, dmod_logger, tmod_logger, coarse_logger, atoms_logger, rnd_logger, prefix_logger = loggers
-
-        if last_prefix is not None:
-            prefix_logger(max_norm(last_prefix[1].detach()))
-
-        # the schedule for the *next* iteration
-        model.tau = tau_at(iteration + 1)
+        frce_logger, dmod_logger, tmod_logger, pos_logger, leaves_logger, rnd_logger = loggers
 
         with torch.no_grad():
             rnd, _ = model.random_forward()
             rnd_logger(max_norm(rnd))
 
+            # audio-rate forces, shown as each frame's peak: (1, n_nodes, n_frames)
             f = model.materialize_forces()
+            f = f.abs().reshape(1, model.n_nodes, model.n_frames, -1).amax(-1)
             frce_logger(f / (f.max() + 1e-12))
 
             dmod_logger(P.signed_control_image(model.materialize_damping_mod()))
             tmod_logger(P.signed_control_image(model.materialize_tension_mod()))
 
-            # (1, n_atoms, n_coarse), one row per atom
-            c = model.coarse()
-            coarse_logger(c[None])
+            per_level = model.tree_positions()
+            pos_logger(positions_image(per_level, model.n_frames)[None])
 
-            # every atom side by side along time: (1, n_nodes, n_atoms * gesture_frames)
-            a = torch.relu(model.atoms)
-            a = a.permute(1, 0, 2).reshape(1, model.n_nodes, -1)
-            atoms_logger(a / (a.max() + 1e-12))
+            # the leaf vectors, in tree order: (1, n_nodes, n_leaves)
+            lv = torch.relu(model.leaves).T[None]
+            leaves_logger(lv / (lv.max() + 1e-12))
 
-            support = (c > 0).sum(dim=-1).float()
-            alive = (model.atoms > 0).float().mean()
+            leaves = per_level[-1]
+            audible = ((leaves >= 0) & (leaves < 1)).float().mean()
+            alive = (model.leaves > 0).float().mean()
             print(
-                f'tau {model.tau:.4g}, coarse support mean {support.mean().item():.2f} '
-                f'max {int(support.max().item())}, entropy {entropy(c).item():.3f}, '
-                f'atoms alive {alive.item():.2f}, force max {f.max().item():.3g}')
+                f'leaf onsets: spread {leaves.std().item():.3f}, audible {audible.item():.2f}; '
+                f'leaf cells alive {alive.item():.2f}, force max {f.max().item():.3g}')
 
         if iteration > 0 and iteration % P.SHARE_EXPORT_EVERY == 0:
             try:
@@ -495,31 +491,16 @@ def overfit_cont(
             except Exception as e:
                 print(f'[share] failed to export share link at iteration {iteration}: {e}')
 
-    def model_eval(model: GestureController, _, target: torch.Tensor):
-        nonlocal last_prefix
-
-        coarse, fine = model.coarse(), model.fine_shift()
-        recon, _ = model.forward(forces=model.render(coarse, fine))
-        loss = mel_loss(target, recon)
-
-        if PREFIX_LOSS:
-            k = sample_prefix_length(model.n_atoms)
-            prefix, _ = model.forward(forces=model.render(coarse, fine, n_active=k))
-            prefix_loss = mel_loss(target, prefix)
-            print(f'prefix k={k}: {prefix_loss.item():.4g} (full {loss.item():.4g})')
-            loss = loss + prefix_loss
-            last_prefix = (k, prefix)
-
-        if model.coarse_mode == 'softmax' and ENTROPY_COEFF > 0:
-            loss = loss + entropy(model.coarse()) * ENTROPY_COEFF
-        if ATOM_SPARSITY_COEFF > 0:
-            loss = loss + torch.relu(model.atoms).mean() * ATOM_SPARSITY_COEFF
-        return recon, loss
+    def model_eval(model: TreeController, _, target: torch.Tensor):
+        recon, _ = model.forward()
+        levels = blur_level_losses(target, recon)
+        print(f'blur levels: fine {levels[0].item():.3f} coarse {levels[-1].item():.3f}')
+        return recon, levels.mean()
 
     overfit_model(
         n_samples=n_samples,
         model=controller,
-        loss_func=mel_loss,
+        loss_func=blur_loss,
         model_eval=model_eval,
         collection_name='parallel_cont',
         logger_factory=logger_factory,
@@ -531,52 +512,52 @@ def overfit_cont(
 
 if __name__ == '__main__':
     parser = ArgumentParser()
-    parser.add_argument('--n-atoms', type=int, default=N_ATOMS)
+    parser.add_argument('--branching', type=int, default=BRANCHING)
     parser.add_argument(
-        '--gesture-fraction', type=float, default=GESTURE_FRACTION,
-        help="each atom's duration, as a fraction of the control plane's (it always spans every node)")
+        '--n-levels', type=int, default=N_LEVELS,
+        help='tree depth; there are branching ** n_levels events')
     parser.add_argument(
-        '--coarse-step-samples', type=int, default=COARSE_STEP_SAMPLES,
-        help='spacing of the coarse start positions, in samples (a multiple of the control rate)')
-    parser.add_argument('--coarse', choices=COARSE_MODES, default=COARSE_MODE)
-    parser.add_argument('--tau-start', type=float, default=TAU_START)
-    parser.add_argument('--tau-end', type=float, default=TAU_END)
-    parser.add_argument('--anneal-iters', type=int, default=ANNEAL_ITERS)
-    parser.add_argument('--entropy-coeff', type=float, default=ENTROPY_COEFF)
-    parser.add_argument('--atom-sparsity', type=float, default=ATOM_SPARSITY_COEFF)
+        '--shift-decay', type=float, default=SHIFT_DECAY,
+        help="level l's shift range (relative to its parent), l >= 2: +- decay ** (l - 1) of the segment")
     parser.add_argument(
-        '--prefix-loss', action='store_true',
-        help='also score a random prefix of the atoms (nested dropout), see the module docstring')
-    parser.add_argument('--prefix-dist', choices=PREFIX_DISTS, default=PREFIX_DIST)
-    parser.add_argument('--prefix-geometric-p', type=float, default=PREFIX_GEOMETRIC_P)
+        '--blur', choices=['both', 'time', 'freq', 'none'], default=BLUR,
+        help='which axes the loss levels blur')
+    parser.add_argument(
+        '--mass-preserving', action=BooleanOptionalAction, default=MASS_PRESERVING,
+        help='rescale each blurred level to the unblurred total (undo edge leakage)')
     # passed through to parallel.py's globals, as in its own CLI
     parser.add_argument('--no-reverb', action='store_true')
     parser.add_argument('--integrator', choices=['control_rate', 'sample_rate'], default=P.INTEGRATOR)
-    parser.add_argument('--excitation', choices=P.EXCITATIONS, default=None)
+    parser.add_argument(
+        '--excitation', choices=[*P.EXCITATIONS, 'learned'], default=EXCITATION,
+        help="pin parallel.py's excitation, or 'learned' for its learned mix "
+             '(whose positions get unreliable gradients, see the module docstring)')
+    parser.add_argument(
+        '--strike-width', type=float, default=STRIKE_WIDTH,
+        help="each event's strike: a unit-area gaussian pulse of this std, in samples (0: an impulse)")
     parser.add_argument('--share-html', action='store_true')
     parser.add_argument('--share-bucket', default=P.SHARE_S3_BUCKET)
     args = parser.parse_args()
 
+    if args.branching < 1 or args.n_levels < 1:
+        parser.error('--branching and --n-levels must be >= 1')
+
     P.USE_REVERB = not args.no_reverb
     P.INTEGRATOR = args.integrator
-    P.FIXED_EXCITATION = args.excitation
+    P.FIXED_EXCITATION = None if args.excitation == 'learned' else args.excitation
+    if P.INTEGRATOR != 'sample_rate':
+        parser.error('the audio-rate event drive needs --integrator sample_rate')
 
-    TAU_START = args.tau_start
-    TAU_END = args.tau_end
-    ANNEAL_ITERS = args.anneal_iters
-    ENTROPY_COEFF = args.entropy_coeff
-    ATOM_SPARSITY_COEFF = args.atom_sparsity
-    PREFIX_LOSS = args.prefix_loss
-    PREFIX_DIST = args.prefix_dist
-    PREFIX_GEOMETRIC_P = args.prefix_geometric_p
+    BLUR = args.blur
+    MASS_PRESERVING = args.mass_preserving
 
-    overfit_cont(
+    overfit_tree(
         n_nodes=P.N_NODES,
         n_samples=N_SAMPLES,
         n_layers=N_LAYERS,
-        n_atoms=args.n_atoms,
-        gesture_fraction=args.gesture_fraction,
-        coarse_step_samples=args.coarse_step_samples,
-        coarse_mode=args.coarse,
+        branching=args.branching,
+        n_levels=args.n_levels,
+        shift_decay=args.shift_decay,
+        strike_width=args.strike_width,
         share_html=args.share_html,
         share_bucket=args.share_bucket or None)
