@@ -573,6 +573,7 @@ const STRATEGY_IDS = ['random', 'physical', 'harp'];
 let lastParams = null;
 
 function randomizeAll() {
+  endRecordingOnInstrumentChange();
   const strategy = STRATEGIES[state.strategy];
   const params = {
     ...strategy.generateLayers(state.n1, state.n2),
@@ -605,6 +606,7 @@ function syncSparsityUI() {
 // sparsity slider can be dragged live without disturbing masses/tensions.
 function regenerateRouters() {
   if (!lastParams) return;
+  endRecordingOnInstrumentChange();
   const strategy = STRATEGIES[state.strategy];
   const routers = strategy.generateRouters(state.n1, state.n2, state.sparsity);
   lastParams.tensionRouter = routers.tensionRouter;
@@ -1159,6 +1161,351 @@ async function ensureAudio() {
   drawScope();
 }
 
+// Copies a decoded instrument's surrounding settings (decodeShareState's
+// result) into `state` and the Play tab's controls -- not its audio params,
+// which need the worklet (see ensureAudio's `loadedShare` branch and
+// applyInstrument).
+function syncControlsFromShare(share) {
+  const byId = (id) => document.getElementById(id);
+  // the UI only ever generates/shares square instruments (n1 === n2 -- see
+  // nodeCountSelect), but decodeShareState still reads them as two
+  // separate fields; a v2+ link should always have them equal, so either
+  // one picks the right <option>.
+  state.n1 = share.n1;
+  state.n2 = share.n2;
+  state.strategy = share.strategy;
+  state.excitationMode = share.excitationMode;
+  state.pulseRate = share.pulseRate;
+  state.sparsity = share.sparsity;
+
+  byId('nodeCountSelect').value = share.n1;
+  byId('strategySelect').value = share.strategy;
+  byId('excitationModeSelect').value = share.excitationMode;
+  byId('excitationModeSelect').disabled = share.params.engine.type === 'resonator';
+  byId('pulseRateSlider').value = share.pulseRate;
+  byId('pulseRateLabel').textContent = `${share.pulseRate.toFixed(0)} Hz`;
+  byId('sparsitySlider').value = share.sparsity;
+  byId('sparsityLabel').textContent = share.sparsity.toFixed(2);
+  byId('volumeSlider').value = share.volume;
+  byId('modDepthSlider').value = share.modDepth;
+  byId('modDepthLabel').textContent = share.modDepth.toFixed(2);
+  byId('reverbMixSlider').value = share.reverbMix;
+}
+
+// --- Presets & performances (localStorage) -----------------------------------
+// Both live in this origin's localStorage as JSON arrays. An instrument is
+// stored as the same binary blob a share link carries (encodeShareState),
+// base64url-encoded -- ~42K characters at 64x64 nodes -- plus the input
+// gain, which share links also keep outside the blob. A performance is a
+// snapshot of the instrument at the moment recording started, plus every
+// strike sent while recording (see sendStrike): only strikes/plucks for
+// now, since they're sparse discrete events; continuous excite, damping
+// and tension-mod gestures aren't captured.
+const PRESETS_KEY = 'dho-synth:presets';
+const PERFORMANCES_KEY = 'dho-synth:performances';
+// browsers allow roughly 5M UTF-16 characters of localStorage per origin
+const STORAGE_BUDGET_CHARS = 5 * 1024 * 1024;
+
+function readStore(key) {
+  try {
+    const items = JSON.parse(localStorage.getItem(key));
+    return Array.isArray(items) ? items : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+function writeStore(key, items) {
+  try {
+    localStorage.setItem(key, JSON.stringify(items));
+    return true;
+  } catch (err) {
+    alert(err && err.name === 'QuotaExceededError'
+      ? 'Browser storage is full. Delete some presets or performances (Library tab) and try again.'
+      : `Couldn't save: ${err && err.message}`);
+    return false;
+  }
+}
+
+function storeId() {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function defaultItemName(kind) {
+  return `${kind} ${new Date().toLocaleString()}`;
+}
+
+// The current instrument (and everything a share link carries), or null
+// before one has been generated/loaded.
+function snapshotInstrument() {
+  const bytes = encodeShareState();
+  if (!bytes) return null;
+  return {
+    data: bytesToBase64Url(bytes),
+    inputGainDb: currentInputGainDb(),
+    n1: state.n1,
+    n2: state.n2,
+    strategy: state.strategy,
+    engine: currentEngineType(),
+  };
+}
+
+// Loads a stored instrument snapshot live: starts audio if needed, resizes
+// the worklet and planes if the node count differs, and applies params,
+// controls, input gain and reverb -- the runtime counterpart of
+// ensureAudio's `loadedShare` branch. The AudioContext's sample rate is
+// fixed at creation (see preferredSampleRate), so a trained instrument
+// loaded this way runs at whatever rate the context already has.
+async function applyInstrument(instrument) {
+  const share = decodeShareState(base64UrlToBytes(instrument.data));
+  await startAudio();
+  endRecordingOnInstrumentChange();
+
+  const resized = share.n1 !== state.n1 || share.n2 !== state.n2;
+  syncControlsFromShare(share);
+  if (resized) workletNode.port.postMessage({ type: 'configure', n1: state.n1, n2: state.n2 });
+  resetPlanes();
+
+  lastParams = share.params;
+  workletNode.port.postMessage({ type: 'setParams', params: lastParams });
+  workletNode.port.postMessage({ type: 'setPulseRate', rate: state.pulseRate });
+  syncExcitationModeUI();
+  syncSparsityUI();
+  renderParamsPanel(lastParams);
+  workletNode.parameters.get('masterGain').setValueAtTime(share.volume, audioCtx.currentTime);
+  workletNode.parameters.get('modDepth').setValueAtTime(share.modDepth, audioCtx.currentTime);
+
+  const gainSlider = document.getElementById('inputGainSlider');
+  gainSlider.value = instrument.inputGainDb || 0;
+  gainSlider.dispatchEvent(new Event('input')); // updates its label and the AudioParam
+
+  if (share.reverbFile) {
+    applyReverbSelection(share.reverbFile, share.reverbMix);
+  } else {
+    reverbGeneration++; // supersede any IR load still in flight (e.g. a first randomize's)
+    if (convolverNode) convolverNode.buffer = null;
+    state.reverb = { file: null, mix: share.reverbMix, loading: false };
+    applyReverbMix(share.reverbMix);
+    renderReverbInfo();
+  }
+}
+
+// --- strikes: the one path every strike takes, so it can be recorded -----
+// A recorded event is [ms since the first event, [j, w, j, w, ...]] -- only
+// the nonzero weights, rounded to 4 decimals (a tent touches ~2 nodes; an
+// AR strike about half of them).
+let recording = null; // { startedAt, instrument, events }
+
+function sendStrike(weights, { record = true } = {}) {
+  if (!workletNode) return;
+  workletNode.port.postMessage({ type: 'strike', weights });
+  if (record && recording) {
+    const flat = [];
+    weights.forEach((w, j) => {
+      if (Math.abs(w) > 1e-4) flat.push(j, Math.round(w * 1e4) / 1e4);
+    });
+    recording.events.push([performance.now() - recording.startedAt, flat]);
+    renderRecordButton();
+  }
+}
+
+function strikeWeightsFromEvent(flat, n1) {
+  const weights = new Array(n1).fill(0);
+  for (let i = 0; i < flat.length; i += 2) {
+    if (flat[i] < n1) weights[flat[i]] = flat[i + 1];
+  }
+  return weights;
+}
+
+function renderRecordButton() {
+  const btn = document.getElementById('recordBtn');
+  if (!btn) return;
+  btn.classList.toggle('recording', !!recording);
+  btn.textContent = recording ? `Stop recording (${recording.events.length})` : 'Record';
+}
+
+async function startRecording() {
+  await startAudio();
+  const instrument = snapshotInstrument();
+  if (!instrument) return;
+  stopPlayback();
+  recording = { startedAt: performance.now(), instrument, events: [] };
+  renderRecordButton();
+}
+
+// Ends the current recording, offering to save it if anything was struck.
+function stopRecording(reason) {
+  const rec = recording;
+  recording = null;
+  renderRecordButton();
+  if (!rec) return;
+  if (rec.events.length === 0) {
+    alert(`${reason ? `${reason} ` : ''}Nothing was recorded: only strikes/plucks are recorded (Strike excitation mode, or a trained instrument).`);
+    return;
+  }
+  const name = prompt(`${reason ? `${reason} ` : ''}Name this performance:`, defaultItemName('Performance'));
+  if (name === null) return;
+  // trim leading silence
+  const t0 = rec.events[0][0];
+  const events = rec.events.map(([t, flat]) => [Math.round(t - t0), flat]);
+  const items = readStore(PERFORMANCES_KEY);
+  items.unshift({
+    id: storeId(),
+    name: name.trim() || defaultItemName('Performance'),
+    created: Date.now(),
+    instrument: rec.instrument,
+    durationMs: events[events.length - 1][0],
+    events,
+  });
+  if (writeStore(PERFORMANCES_KEY, items)) renderLibrary();
+}
+
+// A recording is tied to the instrument it started on, so anything that
+// replaces the instrument (randomize, re-rolled routers, node count, a
+// loaded preset) ends it first.
+function endRecordingOnInstrumentChange() {
+  if (recording) stopRecording('The instrument changed, so recording stopped.');
+}
+
+// --- playback ---------------------------------------------------------------
+let playback = null; // { id, timers }
+
+function stopPlayback() {
+  if (!playback) return;
+  for (const t of playback.timers) clearTimeout(t);
+  playback = null;
+  renderLibrary();
+}
+
+async function playPerformance(perf) {
+  if (recording) {
+    alert('Stop recording before playing a performance.');
+    return;
+  }
+  stopPlayback();
+  await applyInstrument(perf.instrument);
+  const n1 = state.n1;
+  const timers = perf.events.map(([t, flat]) =>
+    setTimeout(() => sendStrike(strikeWeightsFromEvent(flat, n1), { record: false }), t));
+  timers.push(setTimeout(stopPlayback, perf.durationMs + 50));
+  playback = { id: perf.id, timers };
+  renderLibrary();
+}
+
+// --- presets ----------------------------------------------------------------
+async function savePreset() {
+  await startAudio();
+  const instrument = snapshotInstrument();
+  if (!instrument) return;
+  const name = prompt('Name this preset:', defaultItemName('Preset'));
+  if (name === null) return;
+  const items = readStore(PRESETS_KEY);
+  items.unshift({ id: storeId(), name: name.trim() || defaultItemName('Preset'), created: Date.now(), instrument });
+  if (writeStore(PRESETS_KEY, items)) renderLibrary();
+}
+
+function deleteStoredItem(key, item, kind) {
+  if (!confirm(`Delete ${kind} "${item.name}"? This can't be undone.`)) return;
+  if (key === PERFORMANCES_KEY && playback && playback.id === item.id) stopPlayback();
+  writeStore(key, readStore(key).filter((it) => it.id !== item.id));
+  renderLibrary();
+}
+
+// --- Library tab ------------------------------------------------------------
+function formatKB(chars) {
+  return `${((chars * 2) / 1024).toFixed(0)} KB`;
+}
+
+function formatDuration(ms) {
+  const s = Math.round(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function instrumentSummary(instrument) {
+  const engine = instrument.engine && instrument.engine !== 'legacy' ? `, trained (${instrument.engine})` : '';
+  return `${instrument.n1} nodes, ${instrument.strategy}${engine}`;
+}
+
+function libraryItem(item, meta, actions) {
+  const li = document.createElement('li');
+  const text = document.createElement('div');
+  text.className = 'library-text';
+  const name = document.createElement('div');
+  name.className = 'library-name';
+  name.textContent = item.name; // user-entered: never innerHTML
+  const sub = document.createElement('div');
+  sub.className = 'library-meta';
+  sub.textContent = meta;
+  text.append(name, sub);
+  const buttons = document.createElement('div');
+  buttons.className = 'library-actions';
+  for (const [label, onClick, cls] of actions) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    if (cls) b.className = cls;
+    b.addEventListener('click', onClick);
+    buttons.appendChild(b);
+  }
+  li.append(text, buttons);
+  return li;
+}
+
+function renderLibrary() {
+  const presetList = document.getElementById('presetList');
+  const perfList = document.getElementById('performanceList');
+  if (!presetList || !perfList) return;
+
+  const presets = readStore(PRESETS_KEY);
+  presetList.replaceChildren(...presets.map((p) => libraryItem(
+    p,
+    `${new Date(p.created).toLocaleString()} · ${instrumentSummary(p.instrument)} · ${formatKB(JSON.stringify(p).length)}`,
+    [
+      ['Load', () => applyInstrument(p.instrument)],
+      ['Delete', () => deleteStoredItem(PRESETS_KEY, p, 'preset'), 'danger'],
+    ],
+  )));
+  document.getElementById('presetEmpty').hidden = presets.length > 0;
+
+  const perfs = readStore(PERFORMANCES_KEY);
+  perfList.replaceChildren(...perfs.map((p) => {
+    const playing = playback && playback.id === p.id;
+    return libraryItem(
+      p,
+      `${new Date(p.created).toLocaleString()} · ${formatDuration(p.durationMs)}, ${p.events.length} strikes · ${instrumentSummary(p.instrument)} · ${formatKB(JSON.stringify(p).length)}`,
+      [
+        playing ? ['Stop', stopPlayback, 'active'] : ['Play', () => playPerformance(p)],
+        ['Load instrument', () => applyInstrument(p.instrument)],
+        ['Delete', () => deleteStoredItem(PERFORMANCES_KEY, p, 'performance'), 'danger'],
+      ],
+    );
+  }));
+  document.getElementById('performanceEmpty').hidden = perfs.length > 0;
+
+  const usage = document.getElementById('storageUsage');
+  try {
+    let used = 0;
+    for (const key of [PRESETS_KEY, PERFORMANCES_KEY]) used += (localStorage.getItem(key) || '').length;
+    usage.textContent =
+      `Using about ${formatKB(used)} of roughly ${formatKB(STORAGE_BUDGET_CHARS)} of this browser's storage for this site.`;
+  } catch (err) {
+    usage.textContent = "This browser isn't allowing this page to use local storage, so nothing can be saved.";
+  }
+}
+
+function wireLibrary() {
+  document.getElementById('savePresetBtn').addEventListener('click', savePreset);
+  document.getElementById('recordBtn').addEventListener('click', () => {
+    if (recording) stopRecording();
+    else startRecording();
+  });
+  // another tab of this page may have changed the library
+  window.addEventListener('storage', (e) => {
+    if (e.key === PRESETS_KEY || e.key === PERFORMANCES_KEY) renderLibrary();
+  });
+  renderRecordButton();
+  renderLibrary();
+}
+
 // Spatial control planes: each plane lays its target nodes left-to-right and
 // turns pointer position into a per-node weight vector via a triangular
 // "tent" kernel centered on the pointer's X position -- a single click
@@ -1395,9 +1742,7 @@ function buildPlanes() {
       // A trained resonator always strikes too: its learned excitation mix
       // weights the strike against the held noise/bow drive.
       const strikes = state.excitationMode === 'impulse' || currentEngineType() === 'resonator';
-      if (strikes && workletNode) {
-        workletNode.port.postMessage({ type: 'strike', weights });
-      }
+      if (strikes) sendStrike(weights);
     },
   );
   const dampingPlane = createDualZonePlane(
@@ -1427,6 +1772,7 @@ function buildPlanes() {
     state,
     startAudio,
     strikeAt,
+    sendStrike,
     currentEngineType,
     currentKernel: () => dspKernel,
     getWorkletNode: () => workletNode,
@@ -1442,7 +1788,7 @@ function buildPlanes() {
 function strikeAt(x, strength) {
   if (!workletNode) return;
   const weights = tentWeights(x, state.n1).map((w) => w * strength);
-  workletNode.port.postMessage({ type: 'strike', weights });
+  sendStrike(weights);
 }
 
 async function startAudio() {
@@ -1516,23 +1862,47 @@ function renderNodeTable(container, title, nodeParams, showFilter) {
     </table>`;
 }
 
+// Matrices up to this many columns render as a table of numbers; wider
+// ones as a colour-only heatmap that scales to the panel width (values on
+// hover), since dozens of columns of numbers can't fit or be read anyway.
+const MATRIX_NUMERIC_MAX_COLS = 16;
+
+function matrixCellColor(v, lo, hi) {
+  const t = Math.min(1, Math.max(0, (v - lo) / (hi - lo)));
+  const hue = 18 + t * 156; // rust (low) -> mustard -> teal (high)
+  // pale tints (high lightness), so --text (now dark ink) stays readable on top
+  return `hsl(${hue},45%,${82 - t * 14}%)`;
+}
+
 function renderMatrix(container, title, matrix, lo, hi, decimals = 2) {
+  const cols = matrix[0]?.length ?? 0;
+  if (cols > MATRIX_NUMERIC_MAX_COLS) {
+    const cells = matrix
+      .map((row, k) => row
+        .map((v, j) => `<div style="background:${matrixCellColor(v, lo, hi)}" title="[${k}, ${j}] ${v.toFixed(decimals)}"></div>`)
+        .join(''))
+      .join('');
+    container.innerHTML = `
+      <h3>${title}</h3>
+      <div class="matrix-heatmap" style="grid-template-columns:repeat(${cols}, 1fr)">${cells}</div>
+      <div class="matrix-legend">${lo.toFixed(2)} <span style="background:linear-gradient(to right, ${
+        [0, 0.25, 0.5, 0.75, 1].map((t) => matrixCellColor(lo + t * (hi - lo), lo, hi)).join(', ')
+      })"></span> ${hi.toFixed(2)}</div>`;
+    return;
+  }
   const cells = matrix
     .map((row) => `
       <tr>${row
-        .map((v) => {
-          const t = (v - lo) / (hi - lo);
-          const hue = 18 + t * 156; // rust (low) -> mustard -> teal (high)
-          // pale tints (high lightness), so --text (now dark ink) stays readable on top
-          return `<td style="background:hsl(${hue},45%,${82 - t * 14}%)">${v.toFixed(decimals)}</td>`;
-        })
+        .map((v) => `<td style="background:${matrixCellColor(v, lo, hi)}">${v.toFixed(decimals)}</td>`)
         .join('')}</tr>`)
     .join('');
   container.innerHTML = `
     <h3>${title}</h3>
-    <table class="matrix">
-      <tbody>${cells}</tbody>
-    </table>`;
+    <div class="matrix-scroll">
+      <table class="matrix">
+        <tbody>${cells}</tbody>
+      </table>
+    </div>`;
 }
 
 function renderParamsPanel(params) {
@@ -1675,12 +2045,27 @@ function wireTabs() {
   const panels = {
     play: document.getElementById('tab-play'),
     params: document.getElementById('tab-params'),
+    library: document.getElementById('tab-library'),
   };
   buttons.forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.tab;
       buttons.forEach((b) => b.classList.toggle('active', b === btn));
       for (const [key, el] of Object.entries(panels)) el.hidden = key !== target;
+    });
+  });
+}
+
+// Sub-tabs within the Parameters tab: each .subtab-btn shows the
+// #params-<data-subtab> panel and hides its siblings.
+function wireParamsSubtabs() {
+  const buttons = document.querySelectorAll('.subtab-btn');
+  buttons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      buttons.forEach((b) => {
+        b.classList.toggle('active', b === btn);
+        document.getElementById(`params-${b.dataset.subtab}`).hidden = b !== btn;
+      });
     });
   });
 }
@@ -1752,6 +2137,8 @@ function wireMotionMode() {
 
 async function wireControls() {
   wireTabs();
+  wireParamsSubtabs();
+  wireLibrary();
   wireARMode();
   wireFullscreenMode();
   wireMotionMode();
@@ -1786,29 +2173,7 @@ async function wireControls() {
   // see the `loadedShare` branch there) from a shared link, if one was parsed
   // at script load or fetched from its `uri`.
   if (loadedShare) {
-    // the UI only ever generates/shares square instruments (n1 === n2 -- see
-    // nodeCountSelect below), but decodeShareState still reads them as two
-    // separate fields; a v2+ link should always have them equal, so either
-    // one picks the right <option>.
-    state.n1 = loadedShare.n1;
-    state.n2 = loadedShare.n2;
-    state.strategy = loadedShare.strategy;
-    state.excitationMode = loadedShare.excitationMode;
-    state.pulseRate = loadedShare.pulseRate;
-    state.sparsity = loadedShare.sparsity;
-
-    nodeCountSelect.value = loadedShare.n1;
-    strategySelect.value = loadedShare.strategy;
-    excitationModeSelect.value = loadedShare.excitationMode;
-    excitationModeSelect.disabled = loadedShare.params.engine.type === 'resonator';
-    pulseRateSlider.value = loadedShare.pulseRate;
-    pulseRateLabel.textContent = `${loadedShare.pulseRate.toFixed(0)} Hz`;
-    sparsitySlider.value = loadedShare.sparsity;
-    sparsityLabel.textContent = loadedShare.sparsity.toFixed(2);
-    volumeSlider.value = loadedShare.volume;
-    modDepthSlider.value = loadedShare.modDepth;
-    modDepthLabel.textContent = loadedShare.modDepth.toFixed(2);
-    reverbMixSlider.value = loadedShare.reverbMix;
+    syncControlsFromShare(loadedShare);
   }
 
   shareBtn.addEventListener('click', async () => {
@@ -1870,6 +2235,7 @@ async function wireControls() {
   // cost of all three routers combined scales with n^2) -- if the audio
   // glitches/underruns at the higher counts, that's the likely reason.
   function reconfigure() {
+    endRecordingOnInstrumentChange();
     const n = parseInt(nodeCountSelect.value, 10);
     state.n1 = n;
     state.n2 = n;

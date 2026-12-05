@@ -388,7 +388,7 @@ export async function startAR(overlayEl) {
     const scale = (norm * config.gain) / total;
     for (let j = 0; j < n1; j++) weights[j] *= scale;
 
-    bridge.getWorkletNode()?.port.postMessage({ type: 'strike', weights });
+    bridge.sendStrike(weights); // via main.js, so it can be recorded
     setBars(eventBars, weights, Math.max(...weights));
     return true;
   }

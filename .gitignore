@@ -113,6 +113,7 @@ parallel.html
 *.sqlite-wal
 *.sqlite-shm
 dicts.npz
+tree_dicts.npz
 encoded
 *.eqx
 checkpoints

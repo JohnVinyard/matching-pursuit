@@ -2662,7 +2662,7 @@ def build_parser(training: bool = True) -> argparse.ArgumentParser:
             raise argparse.ArgumentTypeError('patch sizes are FRAMES,BINS, both even and >= 2')
         return frames, bins
 
-    parser.add_argument('--information-scope', choices=['patches', 'global'], default='patches',
+    parser.add_argument('--information-scope', choices=['patches', 'global'], default='global',
                         help="'patches': the information loss is measured on half-overlapping spectrogram "
                              "patches of two shapes (--tall-patch, --wide-patch), each patch normalized on "
                              "its own, so only its structure counts, not its level; 'global': on the whole "
@@ -2990,7 +2990,7 @@ def main():
         [orig_audio, recon_audio, random_audio, *synthetic_loggers, residual_logger],
         port=args.port,
         n_workers=1,
-        web_components_version='0.0.101')
+        web_components_version='0.0.102')
 
     model_key, generator_key, random_key = jax.random.split(jax.random.key(args.seed), 3)
     model = build_model(args, model_key, generator_key)
