@@ -78,9 +78,10 @@ const config = {
   triggerHand: 'Right', // MediaPipe handedness label of the trigger hand
 };
 
-const TRIGGER_COLOR = '#3f8a7d';
-const MOD_COLOR = '#d6a53f';
-const FLASH_COLOR = '#c3693f';
+// style-guide palette marks (fixed, not theme-dependent -- drawn over video)
+const TRIGGER_COLOR = '#f2a3b8'; // blush (energy plane mark)
+const MOD_COLOR = '#f0b51e'; // saffron (tension-mod plane mark)
+const FLASH_COLOR = '#e4482a'; // vermilion
 const FLASH_MS = 120;
 
 function gaussian() {
@@ -338,6 +339,18 @@ export async function startAR(overlayEl) {
     openness.fill(0);
     renderToggles();
   }
+  // Show/hide the controls panel (only offered on small screens -- see
+  // #ar-panel-toggle in index.html). Starts hidden on every entry so the
+  // camera view is clear; H toggles it too.
+  const panel = $('#ar-panel');
+  const panelToggle = $('#ar-panel-toggle');
+  function setPanelOpen(open) {
+    panel.classList.toggle('collapsed', !open);
+    panelToggle.textContent = open ? 'Hide controls' : 'Show controls';
+    panelToggle.setAttribute('aria-expanded', String(open));
+  }
+  setPanelOpen(false);
+  listen(panelToggle, 'click', () => setPanelOpen(panel.classList.contains('collapsed')));
   listen(modBtn, 'click', toggleModTarget);
   listen(swapBtn, 'click', swapHands);
   // keyboard shortcuts, since both hands are busy in front of the camera
@@ -345,6 +358,7 @@ export async function startAR(overlayEl) {
     if (e.target instanceof HTMLInputElement) return;
     if (e.key === 'm' || e.key === 'M') toggleModTarget();
     else if (e.key === 's' || e.key === 'S') swapHands();
+    else if (e.key === 'h' || e.key === 'H') setPanelOpen(panel.classList.contains('collapsed'));
   });
   renderToggles();
 

@@ -46,11 +46,11 @@ const OUTER_RING = [0.62, 0.9];
 const ENERGY_RING = [0.32, 0.9];
 
 const ROW_DEFS = [
-  { plane: 'tensionModPlane', zone: 'top', count: (s) => s.n1, section: 'tensionMod', ring: INNER_RING, colorVar: '--mustard' },
-  { plane: 'tensionModPlane', zone: 'bottom', count: (s) => s.n2, section: 'tensionMod', ring: OUTER_RING, colorVar: '--mustard' },
-  { plane: 'dampingPlane', zone: 'top', count: (s) => s.n1, section: 'damping', ring: INNER_RING, colorVar: '--rust' },
-  { plane: 'dampingPlane', zone: 'bottom', count: (s) => s.n2, section: 'damping', ring: OUTER_RING, colorVar: '--rust' },
-  { plane: 'energyPlane', zone: null, count: (s) => s.n1, section: 'energy', ring: ENERGY_RING, colorVar: '--accent' },
+  { plane: 'tensionModPlane', zone: 'top', count: (s) => s.n1, section: 'tensionMod', ring: INNER_RING, colorVar: '--tension-field', markVar: '--tension-mark' },
+  { plane: 'tensionModPlane', zone: 'bottom', count: (s) => s.n2, section: 'tensionMod', ring: OUTER_RING, colorVar: '--tension-field', markVar: '--tension-mark' },
+  { plane: 'dampingPlane', zone: 'top', count: (s) => s.n1, section: 'damping', ring: INNER_RING, colorVar: '--damp-field', markVar: '--damp-mark' },
+  { plane: 'dampingPlane', zone: 'bottom', count: (s) => s.n2, section: 'damping', ring: OUTER_RING, colorVar: '--damp-field', markVar: '--damp-mark' },
+  { plane: 'energyPlane', zone: null, count: (s) => s.n1, section: 'energy', ring: ENERGY_RING, colorVar: '--energy-field', markVar: '--energy-mark' },
 ];
 
 // Same tent-kernel math as main.js's tentWeights/nodePositions (duplicated
@@ -239,7 +239,10 @@ export async function startFullscreen(overlayEl) {
     const a0 = centerRad - SECTION_HALF_SPAN;
     const a1 = centerRad + SECTION_HALF_SPAN;
     const n = def.count(bridge.state);
+    // saturated field per row, with its clashing mark colour lighting up
+    // where it's being played (same pairing as the Play-tab planes)
     const color = colorOf(def.colorVar);
+    const mark = colorOf(def.markVar);
 
     const weights = new Array(n).fill(0);
     for (const b of bindings.values()) {
@@ -248,7 +251,6 @@ export async function startFullscreen(overlayEl) {
       for (let j = 0; j < n; j++) weights[j] += tent[j];
     }
 
-    ctx.fillStyle = color;
     for (let j = 0; j < n; j++) {
       const t0 = j / n;
       const t1 = (j + 1) / n;
@@ -256,8 +258,15 @@ export async function startFullscreen(overlayEl) {
       const wedgeA0 = a0 + (a1 - a0) * (t0 + pad);
       const wedgeA1 = a0 + (a1 - a0) * (t1 - pad);
       drawWedgePath(wedgeA0, wedgeA1, def.ring[0], def.ring[1]);
-      ctx.globalAlpha = 0.15 + Math.min(1, weights[j]) * 0.65;
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = color;
       ctx.fill();
+      const level = Math.min(1, weights[j]);
+      if (level > 0) {
+        ctx.globalAlpha = 0.25 + level * 0.75;
+        ctx.fillStyle = mark;
+        ctx.fill();
+      }
     }
     ctx.globalAlpha = 1;
   }

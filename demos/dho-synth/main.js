@@ -1426,17 +1426,27 @@ function instrumentSummary(instrument) {
   return `${instrument.n1} nodes, ${instrument.strategy}${engine}`;
 }
 
-function libraryItem(item, meta, actions) {
+// One Library entry as a miniature print: series line (kind and number left,
+// date right), wide-caps title, data lines, then a ruled footer of actions.
+function libraryItem(item, series, metaLines, actions) {
   const li = document.createElement('li');
-  const text = document.createElement('div');
-  text.className = 'library-text';
+  const head = document.createElement('div');
+  head.className = 'series';
+  const left = document.createElement('span');
+  left.textContent = series;
+  const right = document.createElement('span');
+  right.textContent = new Date(item.created).toLocaleDateString();
+  head.append(left, right);
   const name = document.createElement('div');
   name.className = 'library-name';
   name.textContent = item.name; // user-entered: never innerHTML
   const sub = document.createElement('div');
   sub.className = 'library-meta';
-  sub.textContent = meta;
-  text.append(name, sub);
+  for (const line of metaLines) {
+    const d = document.createElement('div');
+    d.textContent = line;
+    sub.appendChild(d);
+  }
   const buttons = document.createElement('div');
   buttons.className = 'library-actions';
   for (const [label, onClick, cls] of actions) {
@@ -1446,7 +1456,7 @@ function libraryItem(item, meta, actions) {
     b.addEventListener('click', onClick);
     buttons.appendChild(b);
   }
-  li.append(text, buttons);
+  li.append(head, name, sub, buttons);
   return li;
 }
 
@@ -1456,9 +1466,14 @@ function renderLibrary() {
   if (!presetList || !perfList) return;
 
   const presets = readStore(PRESETS_KEY);
-  presetList.replaceChildren(...presets.map((p) => libraryItem(
+  const seriesNo = (i, n) => `${String(i + 1).padStart(2, '0')} / ${String(n).padStart(2, '0')}`;
+  presetList.replaceChildren(...presets.map((p, i) => libraryItem(
     p,
-    `${new Date(p.created).toLocaleString()} · ${instrumentSummary(p.instrument)} · ${formatKB(JSON.stringify(p).length)}`,
+    `Preset · ${seriesNo(i, presets.length)}`,
+    [
+      instrumentSummary(p.instrument),
+      `${new Date(p.created).toLocaleTimeString()} · ${formatKB(JSON.stringify(p).length)}`,
+    ],
     [
       ['Load', () => applyInstrument(p.instrument)],
       ['Delete', () => deleteStoredItem(PRESETS_KEY, p, 'preset'), 'danger'],
@@ -1467,11 +1482,16 @@ function renderLibrary() {
   document.getElementById('presetEmpty').hidden = presets.length > 0;
 
   const perfs = readStore(PERFORMANCES_KEY);
-  perfList.replaceChildren(...perfs.map((p) => {
+  perfList.replaceChildren(...perfs.map((p, i) => {
     const playing = playback && playback.id === p.id;
     return libraryItem(
       p,
-      `${new Date(p.created).toLocaleString()} · ${formatDuration(p.durationMs)}, ${p.events.length} strikes · ${instrumentSummary(p.instrument)} · ${formatKB(JSON.stringify(p).length)}`,
+      `Performance · ${seriesNo(i, perfs.length)}`,
+      [
+        `${formatDuration(p.durationMs)} · ${p.events.length} strikes`,
+        instrumentSummary(p.instrument),
+        `${new Date(p.created).toLocaleTimeString()} · ${formatKB(JSON.stringify(p).length)}`,
+      ],
       [
         playing ? ['Stop', stopPlayback, 'active'] : ['Play', () => playPerformance(p)],
         ['Load instrument', () => applyInstrument(p.instrument)],
@@ -1825,8 +1845,8 @@ function filterSparkline(taps) {
     })
     .join(' ');
   return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
-    <line x1="0" y1="${h / 2}" x2="${w}" y2="${h / 2}" stroke="#d3c4a3" stroke-width="1" />
-    <polyline points="${points}" fill="none" stroke="#3f8a7d" stroke-width="1.2" />
+    <line x1="0" y1="${h / 2}" x2="${w}" y2="${h / 2}" style="stroke:var(--line)" stroke-width="1" />
+    <polyline points="${points}" fill="none" style="stroke:var(--petrol)" stroke-width="1.2" />
   </svg>`;
 }
 
@@ -1847,7 +1867,7 @@ function renderNodeTable(container, title, nodeParams, showFilter) {
         <td>${f0Hz(p.tensionExp).toFixed(1)}</td>
         <td>${p.dampLambda.toFixed(2)}</td>
         <td>${p.excitationGain.toFixed(2)}</td>
-        <td style="color: ${p.gain > 1 ? '#8c6a1a' : 'inherit'}">${p.gain.toFixed(2)}</td>
+        <td${p.gain > 1 ? ' class="gain-hot"' : ''}>${p.gain.toFixed(2)}</td>
         ${filterCells}
       </tr>`;
     })
@@ -1867,11 +1887,22 @@ function renderNodeTable(container, title, nodeParams, showFilter) {
 // hover), since dozens of columns of numbers can't fit or be read anyway.
 const MATRIX_NUMERIC_MAX_COLS = 16;
 
-function matrixCellColor(v, lo, hi) {
-  const t = Math.min(1, Math.max(0, (v - lo) / (hi - lo)));
-  const hue = 18 + t * 156; // rust (low) -> mustard -> teal (high)
-  // pale tints (high lightness), so --text (now dark ink) stays readable on top
-  return `hsl(${hue},45%,${82 - t * 14}%)`;
+// Style-guide data colours, mixed into the page ground so the ramp works in
+// both colour schemes: a range spanning zero is diverging (vermilion below,
+// petrol above), otherwise sequential ground -> petrol. `strength` caps the
+// mix -- kept low behind numbers so the ink stays readable, higher for the
+// colour-only heatmap.
+function matrixCellColor(v, lo, hi, strength = 0.55) {
+  let t;
+  let hue = '--petrol';
+  if (lo < 0 && hi > 0) {
+    t = v < 0 ? v / lo : v / hi;
+    if (v < 0) hue = '--verm';
+  } else {
+    t = (v - lo) / (hi - lo);
+  }
+  const pct = Math.round(Math.min(1, Math.max(0, t)) * strength * 100);
+  return `color-mix(in oklab, var(${hue}) ${pct}%, var(--bg))`;
 }
 
 function renderMatrix(container, title, matrix, lo, hi, decimals = 2) {
@@ -1879,14 +1910,14 @@ function renderMatrix(container, title, matrix, lo, hi, decimals = 2) {
   if (cols > MATRIX_NUMERIC_MAX_COLS) {
     const cells = matrix
       .map((row, k) => row
-        .map((v, j) => `<div style="background:${matrixCellColor(v, lo, hi)}" title="[${k}, ${j}] ${v.toFixed(decimals)}"></div>`)
+        .map((v, j) => `<div style="background:${matrixCellColor(v, lo, hi, 0.9)}" title="[${k}, ${j}] ${v.toFixed(decimals)}"></div>`)
         .join(''))
       .join('');
     container.innerHTML = `
       <h3>${title}</h3>
       <div class="matrix-heatmap" style="grid-template-columns:repeat(${cols}, 1fr)">${cells}</div>
       <div class="matrix-legend">${lo.toFixed(2)} <span style="background:linear-gradient(to right, ${
-        [0, 0.25, 0.5, 0.75, 1].map((t) => matrixCellColor(lo + t * (hi - lo), lo, hi)).join(', ')
+        [0, 0.25, 0.5, 0.75, 1].map((t) => matrixCellColor(lo + t * (hi - lo), lo, hi, 0.9)).join(', ')
       })"></span> ${hi.toFixed(2)}</div>`;
     return;
   }
@@ -1918,13 +1949,13 @@ function renderReverbInfo() {
   if (!container) return;
   const { file, mix, loading, error } = state.reverb;
   const status = loading
-    ? ' <span style="color:var(--muted)">(loading...)</span>'
+    ? ' <span style="color:var(--soft)">(loading...)</span>'
     : error
       ? ' <span style="color:var(--error)">(failed to load -- dry only)</span>'
       : '';
   container.innerHTML = `
     <h3>Reverb</h3>
-    <p style="margin:0;font-size:0.85rem">
+    <p>
       IR: <strong>${file || '(none yet)'}</strong>${status} &nbsp;&mdash;&nbsp; mix: ${mix.toFixed(2)}
     </p>`;
 
@@ -1948,10 +1979,15 @@ function updateMarkerRow(selector, weights) {
 // independently, so no extra audio graph nodes are needed.
 let scopeMode = 'waveform';
 
+// The scope sits in a paper "print" frame in both colour schemes, so it uses
+// the fixed palette rather than theme colours.
+const SCOPE_PAPER = [0xef, 0xe4, 0xcc]; // --paper
+const SCOPE_INK = [0x0f, 0x5e, 0x86]; // --petrol
+
 function clearScope() {
   const canvas = document.getElementById('scope');
   const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#e9dfcd';
+  ctx.fillStyle = `rgb(${SCOPE_PAPER})`;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 }
 
@@ -1967,11 +2003,9 @@ function setScopeMode(mode) {
 const SPECTROGRAM_MIN_FREQ = 20;
 
 function freqBinColor(value) {
-  // 0 -> panel background, 255 -> accent teal; a single-hue intensity ramp
+  // 0 -> paper, 255 -> petrol; a single-hue intensity ramp
   const t = value / 255;
-  const r = Math.round(0xe9 + t * (0x3f - 0xe9));
-  const g = Math.round(0xdf + t * (0x8a - 0xdf));
-  const b = Math.round(0xcd + t * (0x7d - 0xcd));
+  const [r, g, b] = SCOPE_PAPER.map((p, i) => Math.round(p + t * (SCOPE_INK[i] - p)));
   return `rgb(${r},${g},${b})`;
 }
 
@@ -1986,10 +2020,10 @@ function drawScope() {
 
   function drawWaveformFrame() {
     analyser.getFloatTimeDomainData(timeData);
-    canvasCtx.fillStyle = '#e9dfcd';
+    canvasCtx.fillStyle = `rgb(${SCOPE_PAPER})`;
     canvasCtx.fillRect(0, 0, w, h);
     canvasCtx.lineWidth = 2;
-    canvasCtx.strokeStyle = '#3f8a7d';
+    canvasCtx.strokeStyle = `rgb(${SCOPE_INK})`;
     canvasCtx.beginPath();
     for (let i = 0; i < timeData.length; i++) {
       const x = (i / timeData.length) * w;
@@ -2001,18 +2035,18 @@ function drawScope() {
   }
 
   function drawFreqGridlines(nyquist, logMax) {
-    canvasCtx.font = '10px sans-serif';
+    canvasCtx.font = '600 20px Archivo, system-ui, sans-serif';
     for (const f of [100, 1000, 10000]) {
       if (f >= nyquist) continue;
       const t = (Math.log10(f) - logMin) / (logMax - logMin);
       const y = (1 - t) * (h - 1);
-      canvasCtx.strokeStyle = 'rgba(43,35,24,0.2)';
+      canvasCtx.strokeStyle = 'rgba(29,27,25,0.2)';
       canvasCtx.beginPath();
       canvasCtx.moveTo(0, y);
       canvasCtx.lineTo(w, y);
       canvasCtx.stroke();
-      canvasCtx.fillStyle = 'rgba(43,35,24,0.6)';
-      canvasCtx.fillText(f >= 1000 ? `${f / 1000}kHz` : `${f}Hz`, 4, y - 2);
+      canvasCtx.fillStyle = 'rgba(29,27,25,0.7)';
+      canvasCtx.fillText(f >= 1000 ? `${f / 1000} KHZ` : `${f} HZ`, 8, y - 4);
     }
   }
 
