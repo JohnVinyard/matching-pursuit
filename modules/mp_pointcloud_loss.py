@@ -16,8 +16,19 @@ band:
        residual segment its atom explained, and the CDF of its atom's
        correlation envelope over the whole band, pooled into time bins.
     3. Points are matched with the Hungarian algorithm (scipy, on the CPU),
-       and the loss is the mean squared distance between matched points,
-       summed over bands.
+       and the loss is the squared distance between matched points,
+       averaged over events and summed over bands.  With
+       `amplitude_weighted`, each matched pair's distance is weighted by
+       the larger of its two (detached) MP amplitudes, normalized to mean 1
+       per example and band, so loud events (in either signal) dominate.
+    4. Optionally (`relation_weight` > 0), a "relationship" or texture term:
+       pairs of events in the same band, each represented by the joint
+       feature vector [f_i, f_j], are compared as distributions (target
+       pairs vs reconstruction pairs, no correspondence needed) with the
+       sliced Wasserstein distance.  Pairs are each event with its k
+       nearest events in time ('local'), random pairs ('random'), or every
+       ordered pair ('all').  Projections of [f_i, f_j] onto (u, v) are
+       f_i . u + f_j . v, so pair vectors are never materialized.
 
 Clip length: the stored dictionaries don't record the clip length they were
 learned on, but their largest band always equals it.  A band's atoms are
@@ -271,10 +282,27 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
             freq_weight: float = 32.,
             proj_dim: int = 32,
             use_checkpointing: bool = True,
+            amplitude_weighted: bool = True,
+            relation_weight: float = 0.,
+            relation_pairs: str = 'local',
+            relation_k: int = 8,
+            relation_n_pairs: int = 4096,
+            relation_n_projections: int = 64,
             reference_n_steps: int = 128,
             reference_time_bins: int = 64):
         """
         See MultibandMatchingPursuit for the search's arguments.
+        amplitude_weighted: weight each matched pair's squared distance by
+        max(|target amplitude|, |recon amplitude|) (no gradients), normalized
+        to mean 1 over the pairs in each example and band.
+        relation_weight: weight of the pairwise relationship (texture) term,
+        added to the loss; 0 disables it.
+        relation_pairs: 'local' (each event and its `relation_k` nearest
+        events in time, by MP position), 'random' (`relation_n_pairs`
+        random ordered pairs per example, fresh each call) or 'all' (every
+        ordered pair, n_steps * (n_steps - 1) per example and band).
+        relation_n_projections: random directions for the sliced
+        Wasserstein distance, fresh each call.
         n_time_bins defaults to the reference value times the clip length
         factor.
         use_checkpointing: recompute each step's intermediates in the
@@ -283,6 +311,8 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
         """
         if freq_feature not in ('full', 'random'):
             raise ValueError(f"{freq_feature}: only 'full' and 'random' are ported")
+        if relation_pairs not in ('local', 'random', 'all'):
+            raise ValueError(relation_pairs)
 
         super().__init__(
             dict_path, n_samples, device, n_steps=n_steps, n_positions=n_positions, n_coeffs=n_coeffs,
@@ -295,6 +325,12 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
         self.freq_weight = freq_weight
         self.proj_dim = proj_dim
         self.use_checkpointing = use_checkpointing
+        self.amplitude_weighted = amplitude_weighted
+        self.relation_weight = relation_weight
+        self.relation_pairs = relation_pairs
+        self.relation_k = relation_k
+        self.relation_n_pairs = relation_n_pairs
+        self.relation_n_projections = relation_n_projections
 
         if self.min_size % self.n_time_bins != 0:
             raise ValueError(f'n_time_bins ({self.n_time_bins}) must divide the lowest band size ({self.min_size})')
@@ -358,6 +394,57 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
     # ------------------------------------------------------------------
     # 3. matching and the loss
 
+    def _pair_indices(self, position: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        position: (rows, n) MP positions, no gradients
+        returns: (rows, n_pairs) indices of each pair's first and second
+        event; the same count for every row
+        """
+        rows, n = position.shape
+        if self.relation_pairs == 'random':
+            i = torch.randint(0, n, (rows, self.relation_n_pairs), device=self.device)
+            # never pair an event with itself
+            j = (i + torch.randint(1, n, (rows, self.relation_n_pairs), device=self.device)) % n
+            return i, j
+        if self.relation_pairs == 'local':
+            k = min(self.relation_k, n - 1)
+            dt = (position[:, :, None] - position[:, None, :]).abs().float()
+            dt = dt + torch.eye(n, device=self.device) * float('inf')
+            j = torch.topk(dt, k, dim=-1, largest=False).indices.reshape(rows, n * k)
+            i = torch.arange(n, device=self.device).repeat_interleave(k)[None, :].expand(rows, -1)
+            return i, j
+        ii, jj = torch.meshgrid(torch.arange(n, device=self.device), torch.arange(n, device=self.device), indexing='ij')
+        off = ii != jj
+        return ii[off][None, :].expand(rows, -1), jj[off][None, :].expand(rows, -1)
+
+    def relation_loss(self, t_points, r_points, t_position, r_position) -> torch.Tensor:
+        """
+        Sliced Wasserstein (squared) between the target's and the
+        reconstruction's distributions of event pairs [f_i, f_j], per
+        example, scaled by the pair dimension so it's on the same scale as
+        a squared distance between pairs.
+        t_points, r_points: (batch, n, d); positions: (batch, n)
+        """
+        d = t_points.shape[-1]
+        u = torch.randn(2 * d, self.relation_n_projections, device=self.device)
+        u = u / u.norm(dim=0, keepdim=True)
+        u_first, u_second = u[:d], u[d:]
+
+        # random pairs are shared by target and recon, so identical signals
+        # (identical events) give exactly zero
+        shared = self._pair_indices(t_position) if self.relation_pairs == 'random' else None
+
+        def project(points, position):
+            i, j = shared or self._pair_indices(position)
+            a, b = points @ u_first, points @ u_second  # (batch, n, P)
+            p = self.relation_n_projections
+            return (a.gather(1, i[..., None].expand(-1, -1, p))
+                    + b.gather(1, j[..., None].expand(-1, -1, p)))  # (batch, n_pairs, P)
+
+        t_proj = torch.sort(project(t_points, t_position), dim=1).values
+        r_proj = torch.sort(project(r_points, r_position), dim=1).values
+        return ((r_proj - t_proj) ** 2).mean(dim=(1, 2)).mean() * (2 * d)
+
     @staticmethod
     def hungarian(cost: torch.Tensor) -> torch.Tensor:
         """cost: (batch, n, n) -> (batch, n), the column matched to each row"""
@@ -382,13 +469,13 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
         recon_bands = fft_frequency_decompose(recon, self.min_size)
 
         total = 0.
-        freq_dists, time_dists = [], []
+        freq_dists, time_dists, relation_dists = [], [], []
 
         for k, band in enumerate(self.bands):
             xt = target_bands[band.size].reshape(batch, -1)
             xr = recon_bands[band.size].reshape(batch, -1)
 
-            atom_index, position, _ = self.encode(k, torch.cat([xt, xr.detach()], dim=0))
+            atom_index, position, amplitude = self.encode(k, torch.cat([xt, xr.detach()], dim=0))
 
             # one replay for both (the cost is mostly per-step overhead, not
             # compute); `xt` is detached, so gradients only reach `xr`
@@ -414,8 +501,25 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
             matched = t_points.gather(1, assignment[..., None].expand(-1, -1, t_points.shape[-1]))
             sq = (r_points - matched) ** 2
 
+            if self.amplitude_weighted:
+                # (batch, n_steps): the louder of each matched pair, from the
+                # (no-grad) search; mean 1 per example, so the loss's scale
+                # is unchanged when every event is equally loud
+                amp = amplitude.abs()
+                pair_amp = torch.maximum(amp[batch:], amp[:batch].gather(1, assignment))
+                weight = pair_amp / (pair_amp.mean(dim=-1, keepdim=True) + 1e-8)
+                sq = sq * weight[..., None]
+
             total = total + sq.sum(dim=-1).mean()
             freq_dists.append(sq[..., :n_freq].sum(dim=-1).mean().detach())
             time_dists.append(sq[..., n_freq:].sum(dim=-1).mean().detach())
 
-        return total, dict(freq=torch.stack(freq_dists), time=torch.stack(time_dists))
+            if self.relation_weight > 0:
+                rel = self.relation_loss(t_points, r_points, position[:batch], position[batch:])
+                total = total + self.relation_weight * rel
+                relation_dists.append(rel.detach())
+
+        info = dict(freq=torch.stack(freq_dists), time=torch.stack(time_dists))
+        if relation_dists:
+            info['relation'] = torch.stack(relation_dists)
+        return total, info

@@ -196,7 +196,7 @@ MAX_NORM_BEFORE_LOSS = False
 # entropy_deficit), which pushes the target/recon spectrogram residual
 # toward unstructured, uniform noise, regardless of its scale -- ported
 # from jax_ae.py's --information-coeff. 0 disables it entirely.
-INFORMATION_COEFF = 0
+INFORMATION_COEFF = 0.1
 
 FILTER_SIZE = 256
 
@@ -2375,6 +2375,12 @@ class LayerController(nn.Module):
 LOSS = 'multiband'
 MP_DICT_PATH = None
 POINTCLOUD_WEIGHT = 1.
+# the point cloud loss's pairwise "relationship" (texture) term, added
+# inside it (see MPPointCloudLoss's relation_* arguments); 0 disables it.
+# Set by --relation-weight, --relation-pairs and --relation-k.
+RELATION_WEIGHT = 0.
+RELATION_PAIRS = 'local'
+RELATION_K = 8
 
 # MPPointCloudLoss instances, built lazily (the clip length is only known at
 # the first call), keyed by n_samples
@@ -2385,7 +2391,9 @@ def pointcloud_loss_for(n_samples: int) -> MPPointCloudLoss:
     if n_samples not in _POINTCLOUD_LOSSES:
         if MP_DICT_PATH is None:
             raise ValueError('--loss pointcloud/hybrid requires --mp-dict-path')
-        _POINTCLOUD_LOSSES[n_samples] = MPPointCloudLoss(MP_DICT_PATH, n_samples, device)
+        _POINTCLOUD_LOSSES[n_samples] = MPPointCloudLoss(
+            MP_DICT_PATH, n_samples, device,
+            relation_weight=RELATION_WEIGHT, relation_pairs=RELATION_PAIRS, relation_k=RELATION_K)
     return _POINTCLOUD_LOSSES[n_samples]
 
 
@@ -4048,6 +4056,17 @@ if __name__ == '__main__':
     parser.add_argument(
         '--pointcloud-weight', type=float, default=POINTCLOUD_WEIGHT,
         help='--loss hybrid only: weight of the point cloud loss, added to the spectrogram L1 loss')
+    parser.add_argument(
+        '--relation-weight', type=float, default=RELATION_WEIGHT,
+        help='--loss pointcloud/hybrid only: weight of the pairwise event relationship (texture) term, '
+             'a sliced Wasserstein distance between pairs of events per band; 0 disables it')
+    parser.add_argument(
+        '--relation-pairs', choices=['local', 'random', 'all'], default=RELATION_PAIRS,
+        help="which event pairs the relationship term compares: each event's --relation-k nearest "
+             "in time ('local'), random pairs, or every pair")
+    parser.add_argument(
+        '--relation-k', type=int, default=RELATION_K,
+        help="--relation-pairs local only: neighbors per event")
 
     parser.add_argument(
         '--resume', default=None,
@@ -4065,6 +4084,9 @@ if __name__ == '__main__':
     LOSS = args.loss
     MP_DICT_PATH = args.mp_dict_path
     POINTCLOUD_WEIGHT = args.pointcloud_weight
+    RELATION_WEIGHT = args.relation_weight
+    RELATION_PAIRS = args.relation_pairs
+    RELATION_K = args.relation_k
     ENCODER_ARCH = args.encoder
     USE_REVERB = not args.no_reverb
     INTEGRATOR = args.integrator
