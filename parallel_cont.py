@@ -103,9 +103,9 @@ from util.overfit import overfit_model
 
 BRANCHING = 2
 # BRANCHING ** N_LEVELS leaves (events)
-N_LEVELS = 7
+N_LEVELS = 5
 # level l's shift range, l >= 2: +- SHIFT_DECAY ** (l - 1) of the segment
-SHIFT_DECAY = 0.5
+SHIFT_DECAY = 1
 # each event's strike: a unit-area gaussian pulse of this std, in samples,
 # rather than a full-band impulse (see the module docstring)
 STRIKE_WIDTH = 1.0

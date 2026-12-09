@@ -196,7 +196,7 @@ MAX_NORM_BEFORE_LOSS = False
 # entropy_deficit), which pushes the target/recon spectrogram residual
 # toward unstructured, uniform noise, regardless of its scale -- ported
 # from jax_ae.py's --information-coeff. 0 disables it entirely.
-INFORMATION_COEFF = 0.1
+INFORMATION_COEFF = 0
 
 FILTER_SIZE = 256
 
@@ -2363,7 +2363,7 @@ class LayerController(nn.Module):
 
         return tm, sparse_forces
 
-# spiking = SpikingModel(64, 64, 64, 64, 64).to(device)
+spiking = SpikingModel(64, 64, 64, 64, 64).to(device)
 
 # which reconstruction loss `loss_func` computes (set by --loss):
 #   'multiband'  -- the dense, spectrogram L1 loss (`dense_loss`, below)
@@ -2414,16 +2414,16 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def dense_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """a: the target, b: the reconstruction, each (batch, 1, n_samples)"""
 
-    # base_loss = spiking.compute_multiband_loss(a, b, hard=True)
+    # base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.1
     base_loss = 0
 
-    # a = flattened_multiband_spectrogram(
-    #     a, {'xs': (64, 16)}, smallest_band_size=512)
-    # b = flattened_multiband_spectrogram(
-    #     b, {'xs': (64, 16)}, smallest_band_size=512)
+    a = flattened_multiband_spectrogram(
+        a, {'xs': (64, 16)}, smallest_band_size=512)
+    b = flattened_multiband_spectrogram(
+        b, {'xs': (64, 16)}, smallest_band_size=512)
 
-    a = stft(a, 2048, 256, pad=False)
-    b = stft(b, 2048, 256, pad=False)
+    # a = stft(a, 2048, 256, pad=False)
+    # b = stft(b, 2048, 256, pad=False)
 
     base_loss = base_loss + torch.abs(a - b).sum()
     return base_loss
