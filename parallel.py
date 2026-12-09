@@ -175,9 +175,9 @@ DO_NORM = False
 
 
 # sparse
-SPARSIFY = True
+SPARSIFY = False
 SOFT_SPARSE = False
-SPARSITY_LOSS_COEFF = 1
+SPARSITY_LOSS_COEFF = 0.1
 N_TO_KEEP = 128
 
 # diagnostic-only, imperfect by design: when True, max_norm is applied to
@@ -196,7 +196,7 @@ MAX_NORM_BEFORE_LOSS = False
 # entropy_deficit), which pushes the target/recon spectrogram residual
 # toward unstructured, uniform noise, regardless of its scale -- ported
 # from jax_ae.py's --information-coeff. 0 disables it entirely.
-INFORMATION_COEFF = 0
+INFORMATION_COEFF = 1
 
 FILTER_SIZE = 256
 
@@ -2379,6 +2379,11 @@ POINTCLOUD_WEIGHT = 1.
 # inside it (see MPPointCloudLoss's relation_* arguments); 0 disables it.
 # Set by --relation-weight, --relation-pairs and --relation-k.
 RELATION_WEIGHT = 0.
+# the point cloud loss's level weight (see MPPointCloudLoss's level_weight):
+# None compares each event's log-magnitude spectrum as one vector; a number
+# splits it into spectral shape (weighted as before) and level (its mean,
+# weighted by this; 32. reproduces None).  Set by --level-weight.
+LEVEL_WEIGHT = None
 RELATION_PAIRS = 'local'
 RELATION_K = 8
 
@@ -2393,6 +2398,7 @@ def pointcloud_loss_for(n_samples: int) -> MPPointCloudLoss:
             raise ValueError('--loss pointcloud/hybrid requires --mp-dict-path')
         _POINTCLOUD_LOSSES[n_samples] = MPPointCloudLoss(
             MP_DICT_PATH, n_samples, device,
+            level_weight=LEVEL_WEIGHT,
             relation_weight=RELATION_WEIGHT, relation_pairs=RELATION_PAIRS, relation_k=RELATION_K)
     return _POINTCLOUD_LOSSES[n_samples]
 
@@ -4057,6 +4063,11 @@ if __name__ == '__main__':
         '--pointcloud-weight', type=float, default=POINTCLOUD_WEIGHT,
         help='--loss hybrid only: weight of the point cloud loss, added to the spectrogram L1 loss')
     parser.add_argument(
+        '--level-weight', type=float, default=LEVEL_WEIGHT,
+        help='--loss pointcloud/hybrid only: compare each event\'s spectral shape and level separately, '
+             'with this weight on level (shape keeps its usual weight, 32; 32 here reproduces the '
+             'default, unsplit comparison); omit to keep them together')
+    parser.add_argument(
         '--relation-weight', type=float, default=RELATION_WEIGHT,
         help='--loss pointcloud/hybrid only: weight of the pairwise event relationship (texture) term, '
              'a sliced Wasserstein distance between pairs of events per band; 0 disables it')
@@ -4084,6 +4095,7 @@ if __name__ == '__main__':
     LOSS = args.loss
     MP_DICT_PATH = args.mp_dict_path
     POINTCLOUD_WEIGHT = args.pointcloud_weight
+    LEVEL_WEIGHT = args.level_weight
     RELATION_WEIGHT = args.relation_weight
     RELATION_PAIRS = args.relation_pairs
     RELATION_K = args.relation_k

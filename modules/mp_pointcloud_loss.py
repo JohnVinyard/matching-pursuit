@@ -280,6 +280,7 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
             time_weight: float = 10.,
             freq_feature: str = 'full',
             freq_weight: float = 32.,
+            level_weight: Optional[float] = None,
             proj_dim: int = 32,
             use_checkpointing: bool = True,
             amplitude_weighted: bool = True,
@@ -295,6 +296,14 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
         amplitude_weighted: weight each matched pair's squared distance by
         max(|target amplitude|, |recon amplitude|) (no gradients), normalized
         to mean 1 over the pairs in each example and band.
+        level_weight: None (the default) uses each event's log-magnitude
+        spectrum as is, so its spectral shape and its level are compared as
+        one vector.  Otherwise, the spectrum is split into its shape (minus
+        its mean over bins; `freq_weight` then weights only the shape) and
+        its level (that mean), one coordinate weighted by `level_weight`.
+        The split is orthogonal, so level_weight == freq_weight gives
+        exactly the same distances as None; smaller values make matching
+        and the loss care more about shape than level.
         relation_weight: weight of the pairwise relationship (texture) term,
         added to the loss; 0 disables it.
         relation_pairs: 'local' (each event and its `relation_k` nearest
@@ -323,6 +332,7 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
         self.time_weight = time_weight
         self.freq_feature = freq_feature
         self.freq_weight = freq_weight
+        self.level_weight = level_weight
         self.proj_dim = proj_dim
         self.use_checkpointing = use_checkpointing
         self.amplitude_weighted = amplitude_weighted
@@ -338,7 +348,8 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
         print(f'MPPointCloudLoss: {dict_path}, learned on {self.learned_on}-sample clips, '
               f'scaled x{self.factor} for {n_samples}; {len(self.bands)} bands '
               f'({self.bands[0].size}..{self.bands[-1].size}), {self.n_steps} events and '
-              f'{self.n_time_bins} time bins per band')
+              f'{self.n_time_bins} time bins per band'
+              + ('' if level_weight is None else f'; shape/level split, level weight {level_weight}'))
 
     # ------------------------------------------------------------------
     # 2. event features (differentiable, with the choices held fixed)
@@ -457,7 +468,8 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
         target, recon: (batch, n_samples) or (batch, 1, n_samples).  No
         gradients flow to `target`.
         returns: the loss (mean over the batch, summed over bands), and the
-        matched frequency and time distances per band
+        matched frequency (shape, with level_weight), level (with
+        level_weight) and time distances per band
         """
         batch = target.shape[0]
         target = target.reshape(batch, 1, -1).detach()
@@ -469,7 +481,7 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
         recon_bands = fft_frequency_decompose(recon, self.min_size)
 
         total = 0.
-        freq_dists, time_dists, relation_dists = [], [], []
+        freq_dists, level_dists, time_dists, relation_dists = [], [], [], []
 
         for k, band in enumerate(self.bands):
             xt = target_bands[band.size].reshape(batch, -1)
@@ -483,6 +495,18 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
             t_mag, t_time = mag[:batch].detach(), time[:batch].detach()
             r_mag, r_time = mag[batch:], time[batch:]
 
+            if self.level_weight is None:
+                t_level = r_level = t_mag[..., :0]
+            else:
+                # level: mean log-magnitude over bins (a gain of g adds log g
+                # to it, at least in bins well above MAG_EPSILON); shape: the
+                # rest, invariant to that gain
+                t_level = t_mag.mean(dim=-1, keepdim=True)
+                r_level = r_mag.mean(dim=-1, keepdim=True)
+                t_mag, r_mag = t_mag - t_level, r_mag - r_level
+                level_scale = math.sqrt(self.level_weight)
+                t_level, r_level = t_level * level_scale, r_level * level_scale
+
             scale = math.sqrt(self.freq_weight / (band.atom_size // 2 + 1))
             t_freq, r_freq = t_mag * scale, r_mag * scale
             if self.freq_feature == 'random':
@@ -490,9 +514,10 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
                 proj = torch.randn(t_freq.shape[-1], self.proj_dim, device=self.device) / math.sqrt(self.proj_dim)
                 t_freq, r_freq = t_freq @ proj, r_freq @ proj
 
-            t_points = torch.cat([t_freq, t_time], dim=-1)
-            r_points = torch.cat([r_freq, r_time], dim=-1)
+            t_points = torch.cat([t_freq, t_level, t_time], dim=-1)
+            r_points = torch.cat([r_freq, r_level, r_time], dim=-1)
             n_freq = r_freq.shape[-1]
+            n_level = r_level.shape[-1]
 
             with torch.no_grad():
                 cost = torch.cdist(r_points, t_points) ** 2
@@ -512,7 +537,8 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
 
             total = total + sq.sum(dim=-1).mean()
             freq_dists.append(sq[..., :n_freq].sum(dim=-1).mean().detach())
-            time_dists.append(sq[..., n_freq:].sum(dim=-1).mean().detach())
+            level_dists.append(sq[..., n_freq:n_freq + n_level].sum(dim=-1).mean().detach())
+            time_dists.append(sq[..., n_freq + n_level:].sum(dim=-1).mean().detach())
 
             if self.relation_weight > 0:
                 rel = self.relation_loss(t_points, r_points, position[:batch], position[batch:])
@@ -520,6 +546,8 @@ class MPPointCloudLoss(MultibandMatchingPursuit):
                 relation_dists.append(rel.detach())
 
         info = dict(freq=torch.stack(freq_dists), time=torch.stack(time_dists))
+        if self.level_weight is not None:
+            info['level'] = torch.stack(level_dists)
         if relation_dists:
             info['relation'] = torch.stack(relation_dists)
         return total, info
