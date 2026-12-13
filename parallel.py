@@ -177,8 +177,25 @@ DO_NORM = False
 # sparse
 SPARSIFY = False
 SOFT_SPARSE = False
-SPARSITY_LOSS_COEFF = 0.1
+SPARSITY_LOSS_COEFF = 0
 N_TO_KEEP = 128
+
+# soft sparsity (SPARSIFY = False only).  SPARSITY_PENALTY picks the penalty
+# on the control signal:
+#   'hoyer' -- scale-invariant (L1 / L2 - 1) / (sqrt(N) - 1) per example, in
+#              [0, 1]: 0 for a single active element, 1 for a flat signal.
+#              Rewards concentrating the same energy in fewer elements, but
+#              not shrinking everything, so the level is left to the recon
+#              loss and can't be traded into force_router / gains.  On a
+#              different scale than 'l0': retune SPARSITY_LOSS_COEFF.
+#   'l0'    -- the original: counts active elements, but its gradient is a
+#              constant (L1-like) downward push on every element.
+SPARSITY_PENALTY = 'hoyer'
+# the control head's rectifier (SPARSIFY = False only): a hard relu forward,
+# but backward as a leaky relu with this slope, so units that have gone
+# negative still get the reconstruction gradient and can come back.  0 is a
+# plain relu; None disables rectification (signed control signal, as before).
+STE_RELU_SLOPE = 0.05
 
 # diagnostic-only, imperfect by design: when True, max_norm is applied to
 # recon/synth/synth_recon (but not the real/synthetic *targets* they're
@@ -1126,13 +1143,33 @@ class InstrumentHyperNetwork(nn.Module):
         )
 
 
+def ste_relu(x: torch.Tensor, slope: float) -> torch.Tensor:
+    """
+    relu forward, leaky relu (with `slope`) backward: the output is exactly
+    sparse, but negative inputs still get (scaled) gradient
+    """
+    hard = torch.relu(x)
+    if slope == 0:
+        return hard
+    leaky = F.leaky_relu(x, slope)
+    return leaky + (hard - leaky).detach()
+
+
 class ControlSignalCreator(nn.Module):
 
-    def __init__(self, in_channels: int, control_channels: int, n_to_keep: int, sparsify: bool = True):
+    def __init__(
+            self,
+            in_channels: int,
+            control_channels: int,
+            n_to_keep: int,
+            sparsify: bool = True,
+            rectify_slope: float = None):
         super().__init__()
         self.in_channels = in_channels
         self.control_channels = control_channels
         self.n_to_keep = n_to_keep
+        # see STE_RELU_SLOPE; None leaves the output signed
+        self.rectify_slope = rectify_slope
 
         network = weight_norm(nn.Conv1d(
             in_channels, control_channels, kernel_size=8, stride=1, padding=0))
@@ -1146,8 +1183,10 @@ class ControlSignalCreator(nn.Module):
         # x = torch.abs(x)
         # x = x - x.mean(dim=(1, 2), keepdim=True)
         # x = torch.relu(x)
-        
-        
+
+        if self.rectify_slope is not None:
+            x = ste_relu(x, self.rectify_slope)
+
         if self.sparsify:
             x = sparsify(x, n_to_keep=self.n_to_keep, soft=SOFT_SPARSE)
         return x
@@ -1256,7 +1295,8 @@ class InstrumentAutoencoder(nn.Module):
                 channels, channels, n_to_keep=n_to_keep, sparsify=False)
 
         self.control = ControlSignalCreator(
-            channels, n_nodes, n_to_keep=n_to_keep, sparsify=SPARSIFY)
+            channels, n_nodes, n_to_keep=n_to_keep, sparsify=SPARSIFY,
+            rectify_slope=None if SPARSIFY else STE_RELU_SLOPE)
         self.tension = ControlSignalCreator(
             channels, n_nodes, n_to_keep=16, sparsify=True)
         self.damp = ControlSignalCreator(
@@ -1692,6 +1732,27 @@ def l0_norm(x: torch.Tensor):
     y = backward + (forward - backward).detach()
 
     return y.sum()
+
+
+def hoyer_penalty(x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """
+    Scale-invariant sparsity penalty, averaged over the batch: per example,
+    (L1 / L2 - 1) / (sqrt(N) - 1), in [0, 1] -- 0 when one element holds all
+    the energy, 1 when it's spread evenly.  See SPARSITY_PENALTY.
+    """
+    x = x.reshape(x.shape[0], -1)
+    n = x.shape[-1]
+    ratio = x.abs().sum(dim=-1) / (x.norm(dim=-1) + eps)
+    return ((ratio - 1) / (n ** 0.5 - 1)).mean()
+
+
+def sparsity_penalty(x: torch.Tensor) -> torch.Tensor:
+    """the control signal's sparsity penalty, per SPARSITY_PENALTY"""
+    if SPARSITY_PENALTY == 'hoyer':
+        return hoyer_penalty(x)
+    if SPARSITY_PENALTY == 'l0':
+        return l0_norm(x)
+    raise ValueError(f'unknown SPARSITY_PENALTY {SPARSITY_PENALTY!r}')
 
 
 def l1_norm(x: torch.Tensor) -> torch.Tensor:
@@ -2423,13 +2484,13 @@ def dense_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     # base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.1
     base_loss = 0
 
-    a = flattened_multiband_spectrogram(
-        a, {'xs': (64, 16)}, smallest_band_size=512)
-    b = flattened_multiband_spectrogram(
-        b, {'xs': (64, 16)}, smallest_band_size=512)
+    # a = flattened_multiband_spectrogram(
+    #     a, {'xs': (64, 16)}, smallest_band_size=512)
+    # b = flattened_multiband_spectrogram(
+    #     b, {'xs': (64, 16)}, smallest_band_size=512)
 
-    # a = stft(a, 2048, 256, pad=False)
-    # b = stft(b, 2048, 256, pad=False)
+    a = stft(a, 2048, 256, pad=False)
+    b = stft(b, 2048, 256, pad=False)
 
     base_loss = base_loss + torch.abs(a - b).sum()
     return base_loss
@@ -3024,7 +3085,7 @@ def real_example_loss(model: 'InstrumentAutoencoder', batch: torch.Tensor) -> Tu
     sparsity_coeff = 0 if SPARSIFY else 1
     info_loss = information_loss(batch, maybe_max_norm(recon))
     loss = loss_func(batch, maybe_max_norm(recon)) \
-        + (l0_norm(control_signal) * SPARSITY_LOSS_COEFF * sparsity_coeff) \
+        + (sparsity_penalty(control_signal) * SPARSITY_LOSS_COEFF * sparsity_coeff) \
         + (info_loss * INFORMATION_COEFF)
     sparsity = (control_signal > 0).sum() / control_signal.numel()
     return loss, dict(control_signal=control_signal, recon=recon, info_loss=info_loss, sparsity=sparsity)
@@ -3099,15 +3160,29 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_
 
     collection = LmdbCollection(path='parallel')
 
-    recon_audio, orig_audio = loggers(
-        ['recon', 'orig'],
+    # random: the first example's estimated instrument, driven by a sparse
+    # (4-8 event) random control signal instead of its own -- see
+    # InstrumentAutoencoder.random_forward
+    recon_audio, orig_audio, random_audio = loggers(
+        ['recon', 'orig', 'random'],
         'audio/wav',
         encode_audio,
         collection)
 
+    # the first example's (nodes, frames) control signal, see control_image
+    control_logger, = loggers(
+        ['control'],
+        SupportedContentType.Spectrogram.value,
+        lambda x: x.data.cpu().numpy()[0],
+        collection,
+        NumpySerializer(),
+        NumpyDeserializer())
+
     serve_conjure([
         orig_audio,
         recon_audio,
+        random_audio,
+        control_logger,
     ],
         port=9998,
         n_workers=1,
@@ -3127,6 +3202,10 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_
         loss, out = real_example_loss(analysis_model, batch)
         recon = out['recon']
         recon_audio(max_norm(recon[0, ...]))
+        control_logger(control_image(out['control_signal'][:1].detach()))
+        with torch.no_grad():
+            rnd = analysis_model.random_forward(batch[:1], n_to_keep=randint(4, 8))
+            random_audio(max_norm(rnd[0, ...]))
 
         loss.backward()
 
@@ -3348,7 +3427,7 @@ def overfit_autoencoder(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: 
         # if we are "hard" sparsifying, then don't bother with sparsity loss
         sparsity_coeff = 0 if SPARSIFY else 1
         loss = loss_func(target, recon) \
-            + (l0_norm(control_signal) * SPARSITY_LOSS_COEFF * sparsity_coeff) \
+            + (sparsity_penalty(control_signal) * SPARSITY_LOSS_COEFF * sparsity_coeff) \
             + (info_loss * INFORMATION_COEFF)
         return recon, loss
 
@@ -3824,6 +3903,17 @@ def signed_control_image(x: torch.Tensor) -> torch.Tensor:
     return torch.cat([torch.relu(x), torch.relu(-x)], dim=1)
 
 
+def control_image(x: torch.Tensor) -> torch.Tensor:
+    """
+    A (batch, nodes, frames) encoder control signal as a [0, 1] image for
+    the Spectrogram logger: scaled by its largest value when the control
+    head is rectified (see STE_RELU_SLOPE), else as signed_control_image.
+    """
+    if (x < 0).any():
+        return signed_control_image(x)
+    return x / (x.max() + 1e-12)
+
+
 # how many of the most recent excitation mixes overfit_osc's `excitation`
 # logger shows
 EXCITATION_HISTORY = 100
@@ -3966,7 +4056,7 @@ def overfit_osc(
         info_loss = information_loss(target, recon)
         print('info', info_loss.item())
         loss = loss_func(target, recon) \
-            + (l0_norm(control_signal) * SPARSITY_LOSS_COEFF * sparsity_coeff) \
+            + (sparsity_penalty(control_signal) * SPARSITY_LOSS_COEFF * sparsity_coeff) \
             + (info_loss * INFORMATION_COEFF)
         return recon, loss
 
