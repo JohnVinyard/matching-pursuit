@@ -479,9 +479,7 @@ class HierarchicalInstrumentAutoencoder(nn.Module):
             params: P.InstrumentDefinitionTensors = layer.forward(latents)
             params.excitation_mix = excitation_mix
             params.bow_tension = bow_tension
-            diff = 1 - self.hyper_params.base_resonance
-            params.damping = self.hyper_params.base_resonance \
-                + (P.damping_nonlinearity(params.damping) * diff * 0.9998)
+            params.damping = P.compute_damping(params.damping, self.hyper_params.base_resonance)
             params_list.append(params)
 
         return dict(

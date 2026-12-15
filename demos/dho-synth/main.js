@@ -13,6 +13,10 @@ const state = {
   strategy: 'random',
   excitationMode: 'sustained',
   pulseRate: 100,
+  // mirrors of the masterGain/modDepth AudioParams, whose own .value is
+  // stale until the (possibly suspended) context next renders
+  volume: 0.6,
+  modDepth: 1,
   reverb: { file: null, mix: 0, loading: false },
   // meta control over skewedDampLambda's sampling range (see
   // effectiveDampLambdaRange below) -- only affects future randomization,
@@ -71,7 +75,7 @@ let reverbGeneration = 0;
 // by filename so re-picking a previously-heard IR is instant; only
 // first-time picks incur a network fetch.
 async function applyReverbSelection(file, mix) {
-  if (!audioCtx) return;
+  if (!convolverNode) return; // audio graph not built yet (see ensureAudio)
   const myGen = ++reverbGeneration;
 
   state.reverb = { file, mix, loading: true, error: false };
@@ -824,10 +828,8 @@ function encodeShareState() {
   view.setUint8(offset, reverbIdx >= 0 ? reverbIdx : 255); offset += 1;
   view.setUint8(offset, quantizeU8(state.sparsity, 0, 0.95)); offset += 1;
   view.setUint8(offset, quantizeU8(state.pulseRate, 20, 400)); offset += 1;
-  const volume = workletNode ? workletNode.parameters.get('masterGain').value : 0.6;
-  const modDepth = workletNode ? workletNode.parameters.get('modDepth').value : 1;
-  view.setUint8(offset, quantizeU8(volume, 0, 10)); offset += 1;
-  view.setUint8(offset, quantizeLogU8(modDepth, 0.1, 10)); offset += 1;
+  view.setUint8(offset, quantizeU8(state.volume, 0, 10)); offset += 1;
+  view.setUint8(offset, quantizeLogU8(state.modDepth, 0.1, 10)); offset += 1;
   view.setUint8(offset, quantizeU8(state.reverb.mix, 0, 1)); offset += 1;
   offset = encodeEngine(view, offset, engine);
 
@@ -1090,12 +1092,37 @@ async function fetchKernelWasm() {
 // which kernel the worklet reported running: 'wasm', 'js', or null (not yet)
 let dspKernel = null;
 
-async function ensureAudio() {
+let audioSetup = null; // Promise, once setup has begun
+
+// Builds the audio graph and the first instrument, once: every caller waits
+// on the same setup. Runs at page load (see wireControls), where the
+// browser keeps the context suspended until the visitor interacts with the
+// page -- see wireAudioUnlock. A failed setup can be retried by calling
+// this again.
+function ensureAudio() {
+  if (!audioSetup) {
+    audioSetup = setupAudio().catch((err) => {
+      audioCtx?.close().catch(() => {});
+      audioCtx = null;
+      workletNode = null;
+      audioSetup = null;
+      throw err;
+    });
+  }
+  return audioSetup;
+}
+
+async function setupAudio() {
   // a `uri=` instrument decides the context's sample rate and what plays
   await shareReady;
-  if (audioCtx) return;
 
   audioCtx = createAudioContext();
+  audioCtx.addEventListener('statechange', () => {
+    // e.g. iOS interrupting audio for a call: needs a fresh interaction
+    if (audioCtx && audioCtx.state !== 'running') userActivated = false;
+    renderAudioHint();
+  });
+  if (userActivated) resumeAudio(); // interacted while the page was loading
   const [wasmBytes] = await Promise.all([
     fetchKernelWasm(),
     audioCtx.audioWorklet.addModule('dho-processor.js'),
@@ -1141,14 +1168,15 @@ async function ensureAudio() {
   workletNode.port.postMessage({ type: 'configure', n1: state.n1, n2: state.n2 });
   workletNode.port.postMessage({ type: 'setExcitationMode', mode: state.excitationMode });
   workletNode.port.postMessage({ type: 'setPulseRate', rate: state.pulseRate });
+  // already holds a share link's values, if there was one (syncControlsFromShare)
+  workletNode.parameters.get('masterGain').setValueAtTime(state.volume, audioCtx.currentTime);
+  workletNode.parameters.get('modDepth').setValueAtTime(state.modDepth, audioCtx.currentTime);
 
   if (loadedShare) {
     lastParams = loadedShare.params;
     workletNode.port.postMessage({ type: 'setParams', params: lastParams });
     syncExcitationModeUI();
     renderParamsPanel(lastParams);
-    workletNode.parameters.get('masterGain').setValueAtTime(loadedShare.volume, audioCtx.currentTime);
-    workletNode.parameters.get('modDepth').setValueAtTime(loadedShare.modDepth, audioCtx.currentTime);
     if (loadedShare.reverbFile) {
       applyReverbSelection(loadedShare.reverbFile, loadedShare.reverbMix);
     } else {
@@ -1177,6 +1205,8 @@ function syncControlsFromShare(share) {
   state.excitationMode = share.excitationMode;
   state.pulseRate = share.pulseRate;
   state.sparsity = share.sparsity;
+  state.volume = share.volume;
+  state.modDepth = share.modDepth;
 
   byId('nodeCountSelect').value = share.n1;
   byId('strategySelect').value = share.strategy;
@@ -1298,6 +1328,10 @@ let recording = null; // { startedAt, instrument, events }
 
 function sendStrike(weights, { record = true } = {}) {
   if (!workletNode) return;
+  // With audio locked (a touch only unlocks it on release), strikes would
+  // queue up and all sound at once later, so drop them. Once the visitor has
+  // interacted, resuming is already under way, so the first note still plays.
+  if (audioCtx.state !== 'running' && !userActivated) return;
   workletNode.port.postMessage({ type: 'strike', weights });
   if (record && recording) {
     const flat = [];
@@ -1811,12 +1845,56 @@ function strikeAt(x, strength) {
   sendStrike(weights);
 }
 
+// Resolves once audio is set up and running; call from a user interaction.
 async function startAudio() {
   await ensureAudio();
-  if (audioCtx.state === 'suspended') await audioCtx.resume();
-  const startBtn = document.getElementById('startBtn');
-  startBtn.textContent = 'Audio running';
-  startBtn.disabled = true;
+  if (audioCtx.state !== 'running') await audioCtx.resume();
+}
+
+// --- unlocking audio --------------------------------------------------------
+// Browsers hold an AudioContext suspended until the visitor interacts with
+// the page, and iOS can suspend it again later (a call, the screen locking),
+// so any interaction anywhere resumes it, for the life of the page.
+let userActivated = false; // has an interaction unlocked audio since it last stopped?
+
+function resumeAudio() {
+  audioCtx.resume().catch((err) => console.warn('Could not resume audio', err));
+}
+
+function renderAudioHint(failed = false) {
+  const hint = document.getElementById('audio-hint');
+  hint.textContent = failed
+    ? "Audio couldn't load. Tap anywhere to retry"
+    : 'Tap anywhere to enable sound';
+  hint.hidden = !failed && !!audioCtx && audioCtx.state === 'running';
+}
+
+function setUpAudioInBackground() {
+  ensureAudio().then(
+    () => renderAudioHint(),
+    (err) => {
+      console.error('Audio setup failed:', err);
+      renderAudioHint(true);
+    },
+  );
+}
+
+function wireAudioUnlock() {
+  const unlock = (e) => {
+    // Not every event counts as an interaction to the browser: a mouse press
+    // does, but a touch or pen only does on release, and Escape never does.
+    if (e.type === 'pointerdown' && e.pointerType !== 'mouse') return;
+    if (e.type === 'keydown' && e.key === 'Escape') return;
+    if (audioCtx && audioCtx.state === 'running') return;
+    userActivated = true;
+    // resume within the event itself: Safari won't honour it after an await
+    if (audioCtx) resumeAudio();
+    else if (!audioSetup) setUpAudioInBackground(); // an earlier setup failed
+  };
+  // capture phase, so this runs before the control being touched responds
+  for (const type of ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown']) {
+    window.addEventListener(type, unlock, { capture: true, passive: true });
+  }
 }
 
 function resetPlanes() {
@@ -2170,6 +2248,7 @@ function wireMotionMode() {
 }
 
 async function wireControls() {
+  wireAudioUnlock();
   wireTabs();
   wireParamsSubtabs();
   wireLibrary();
@@ -2177,7 +2256,6 @@ async function wireControls() {
   wireFullscreenMode();
   wireMotionMode();
 
-  const startBtn = document.getElementById('startBtn');
   const randomizeBtn = document.getElementById('randomizeBtn');
   const nodeCountSelect = document.getElementById('nodeCountSelect');
   const volumeSlider = document.getElementById('volumeSlider');
@@ -2203,7 +2281,7 @@ async function wireControls() {
   await shareReady;
 
   // Restore UI state (not audio params yet -- those need workletNode, which
-  // doesn't exist until ensureAudio() runs on the first Start-audio click;
+  // doesn't exist until ensureAudio() runs at the end of this function;
   // see the `loadedShare` branch there) from a shared link, if one was parsed
   // at script load or fetched from its `uri`.
   if (loadedShare) {
@@ -2213,7 +2291,7 @@ async function wireControls() {
   shareBtn.addEventListener('click', async () => {
     const url = buildShareUrl();
     if (!url) {
-      shareBtn.textContent = 'Start audio first';
+      shareBtn.textContent = 'Still loading';
       setTimeout(() => { shareBtn.textContent = 'Share'; }, 1500);
       return;
     }
@@ -2256,8 +2334,6 @@ async function wireControls() {
     scopeModeBtn.textContent = next === 'waveform' ? 'Spectrogram' : 'Waveform';
   });
 
-  startBtn.addEventListener('click', startAudio);
-
   randomizeBtn.addEventListener('click', () => {
     randomizeAll();
   });
@@ -2294,9 +2370,9 @@ async function wireControls() {
   });
 
   volumeSlider.addEventListener('input', () => {
+    state.volume = parseFloat(volumeSlider.value);
     if (!workletNode) return;
-    workletNode.parameters.get('masterGain').setValueAtTime(
-      parseFloat(volumeSlider.value), audioCtx.currentTime);
+    workletNode.parameters.get('masterGain').setValueAtTime(state.volume, audioCtx.currentTime);
   });
 
   sparsitySlider.addEventListener('input', () => {
@@ -2308,6 +2384,7 @@ async function wireControls() {
   modDepthSlider.addEventListener('input', () => {
     const depth = parseFloat(modDepthSlider.value);
     modDepthLabel.textContent = depth.toFixed(2);
+    state.modDepth = depth;
     if (workletNode) {
       workletNode.parameters.get('modDepth').setValueAtTime(depth, audioCtx.currentTime);
     }
@@ -2331,6 +2408,8 @@ async function wireControls() {
   buildPlanes();
 
   if (finishShareLoading) finishShareLoading(shareLoadError);
+
+  setUpAudioInBackground();
 }
 
 window.addEventListener('DOMContentLoaded', wireControls);

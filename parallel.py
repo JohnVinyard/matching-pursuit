@@ -177,7 +177,7 @@ DO_NORM = False
 # sparse
 SPARSIFY = False
 SOFT_SPARSE = False
-SPARSITY_LOSS_COEFF = 0.1
+SPARSITY_LOSS_COEFF = 10
 N_TO_KEEP = 128
 
 # soft sparsity (SPARSIFY = False only).  SPARSITY_PENALTY picks the penalty
@@ -360,9 +360,30 @@ FM_LAYER_GAIN = 15.
 FM_LAYER_GAIN_DIRECT = 150.
 
 
-def damping_nonlinearity(x: torch.Tensor) -> torch.Tensor:
-    return torch.sigmoid(x)
-    # return torch.clamp(x, 0, 1)
+# if True, compute_damping's sigmoid interpolates log(1 - damping), the (log)
+# fraction of amplitude lost per control frame, rather than damping itself.  With
+# 512-sample frames, 0.99 -> 0.999 is a ~2s -> ~20s decay, but only 1% of the
+# linear range: a raw value of 0 gives 0.51, and 0.99 and 0.999 sit out at
+# ~4.6 and ~7.1, a long way to travel at LEARNING_RATE.  In log space 0 gives
+# 0.986, and 0.95, 0.99 and 0.999 are at ~-0.6, ~0.15 and ~1.4.  The range
+# is the same either way, but a raw value doesn't mean the same damping, so
+# checkpoints trained with one setting need that same setting.
+LOG_SPACE_DAMPING = True
+# the longest resonance is this fraction of (1 - base_resonance) below 1
+MIN_DAMPING_LOSS = 2e-4
+
+
+def compute_damping(x: torch.Tensor, base_resonance: float) -> torch.Tensor:
+    """
+    unbounded x -> the per-control-frame decay multiplier, increasing in x,
+    from base_resonance to 1 - (1 - base_resonance) * MIN_DAMPING_LOSS (see
+    LOG_SPACE_DAMPING)
+    """
+    diff = 1 - base_resonance
+    u = torch.sigmoid(x)
+    if LOG_SPACE_DAMPING:
+        return 1 - diff * torch.exp(u * math.log(MIN_DAMPING_LOSS))
+    return base_resonance + u * diff * (1 - MIN_DAMPING_LOSS)
 
 
 def compute_tension(t: torch.Tensor) -> torch.Tensor:
@@ -1430,8 +1451,7 @@ class InstrumentAutoencoder(nn.Module):
             params: InstrumentDefinitionTensors = layer.forward(latents)
             params.excitation_mix = excitation_mix
             params.bow_tension = bow_tension
-            diff = 1 - self.hyper_params.base_resonance
-            params.damping = self.hyper_params.base_resonance + (damping_nonlinearity(params.damping) * diff * 0.9998)
+            params.damping = compute_damping(params.damping, self.hyper_params.base_resonance)
             resonances.append(params.damping)
             # params.mass = 1e-5 + F.softplus(params.mass)
             # params.mass = torch.abs(params.mass)
@@ -1525,8 +1545,7 @@ class InstrumentAutoencoder(nn.Module):
             params: InstrumentDefinitionTensors = layer.forward(latents)
             params.excitation_mix = excitation_mix
             params.bow_tension = bow_tension
-            diff = 1 - self.hyper_params.base_resonance
-            params.damping = self.hyper_params.base_resonance + (torch.sigmoid(params.damping) * diff * 0.9998)
+            params.damping = compute_damping(params.damping, self.hyper_params.base_resonance)
             params_list.append(params)
 
         rooms = torch.relu(self.room_mix.forward(latents))
@@ -2499,8 +2518,8 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def dense_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """a: the target, b: the reconstruction, each (batch, 1, n_samples)"""
 
-    # base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.01
-    base_loss = 0
+    base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.01
+    # base_loss = 0
 
     # a = flattened_multiband_spectrogram(
     #     a, {'xs': (64, 16)}, smallest_band_size=512)
@@ -2576,18 +2595,16 @@ def random_synthetic_instrument(
     for self_supervised's synthetic-data parameter-recovery loss. Ranges
     mirror Layer's own randomly-initialized parameters (i.e. "what a
     plausible instrument looks like"), and mass/tension/filters reuse the
-    same compute_mass/compute_tension/compute_filters helpers the model
+    same compute_mass/compute_tension/compute_damping/compute_filters helpers the model
     itself uses, so the known values stay in the same distribution family
     the model is actually trying to recover, rather than drifting onto
     their own convention -- in particular, known filters are low-pass by
     construction too (see compute_filters), not plain white noise.
     """
-    diff = 1 - base_resonance
-
     mass = compute_mass(torch.zeros(batch_size, n_nodes, 1, device=device).uniform_(-3, 3))
     tension = compute_tension(torch.zeros(batch_size, n_nodes, 1, device=device).uniform_(*TENSION_EXPONENT_RANGE))
-    damping = base_resonance + (
-        torch.sigmoid(torch.zeros(batch_size, n_nodes, 1, device=device).uniform_(-3, 3)) * diff * 0.9998)
+    damping = compute_damping(
+        torch.zeros(batch_size, n_nodes, 1, device=device).uniform_(-3, 3), base_resonance)
 
     filter_taps = torch.zeros(batch_size, n_nodes, n_filter_taps, device=device).uniform_(-0.01, 0.01)
     filters = compute_filters(filter_taps, filter_size)
