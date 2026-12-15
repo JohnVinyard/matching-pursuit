@@ -25,17 +25,18 @@
 
 const DEG = Math.PI / 180;
 
-// Same three-way arrangement as ar-mode.js's ARCS (energy bottom, damping
-// right, tension-mod left), but each section's actual angular span is
+// Same three-way arrangement as ar-mode.js's ARCS (energy top, damping
+// lower right, tension-mod lower left), but each section's actual angular span is
 // narrower than its full 120-degree allotment, leaving GAP_DEG of dead zone
 // between each pair of neighbors.
 const GAP_DEG = 14;
 const SECTION_HALF_SPAN = ((120 - GAP_DEG) * DEG) / 2;
 
 const SECTIONS = {
-  energy: { centerDeg: -90 },
-  damping: { centerDeg: 30 },
-  tensionMod: { centerDeg: 150 },
+  // labels match the Play tab's; see drawLabels
+  energy: { centerDeg: -90, label: 'Control Plane/Inject Energy' },
+  damping: { centerDeg: 30, label: 'Damping' },
+  tensionMod: { centerDeg: 150, label: 'Bend/Tension Mod' },
 };
 
 // Inner ring = layer 1, outer ring = layer 2, for the two dual-zone types;
@@ -271,11 +272,33 @@ export async function startFullscreen(overlayEl) {
     ctx.globalAlpha = 1;
   }
 
+  // Section names just outside the diagram, and ring names (layer 1/2) in
+  // the dead zone between damping and tension-mod, so no label ever sits on
+  // a touch target.
+  function drawLabels() {
+    const edge = OUTER_RING[1];
+    const midRadius = (ring) => (ring[0] + ring[1]) / 2;
+    ctx.fillStyle = colorOf('--soft');
+    ctx.textAlign = 'center';
+    ctx.font = '600 13px Archivo, system-ui, sans-serif';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(SECTIONS.energy.label.toUpperCase(), cx, cy - edge * ry - 8);
+    ctx.textBaseline = 'top';
+    ctx.fillText(SECTIONS.tensionMod.label.toUpperCase(), cx - rx / 2, cy + edge * ry + 10);
+    ctx.fillText(SECTIONS.damping.label.toUpperCase(), cx + rx / 2, cy + edge * ry + 10);
+
+    ctx.font = '600 11px Archivo, system-ui, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('L1', cx, cy + midRadius(INNER_RING) * ry);
+    ctx.fillText('L2', cx, cy + midRadius(OUTER_RING) * ry);
+  }
+
   let rafHandle = null;
   function frame() {
     rafHandle = requestAnimationFrame(frame);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     for (const def of ROW_DEFS) drawRow(def);
+    drawLabels();
   }
 
   window.addEventListener('resize', resize);
