@@ -1256,7 +1256,7 @@ function writeStore(key, items) {
     return true;
   } catch (err) {
     alert(err && err.name === 'QuotaExceededError'
-      ? 'Browser storage is full. Delete some presets or performances (Library tab) and try again.'
+      ? 'Browser storage is full. Delete some presets or performances (Saved tab) and try again.'
       : `Couldn't save: ${err && err.message}`);
     return false;
   }
@@ -1450,7 +1450,7 @@ function deleteStoredItem(key, item, kind) {
   renderLibrary();
 }
 
-// --- Library tab ------------------------------------------------------------
+// --- Saved tab --------------------------------------------------------------
 function formatKB(chars) {
   return `${((chars * 2) / 1024).toFixed(0)} KB`;
 }
@@ -1465,7 +1465,7 @@ function instrumentSummary(instrument) {
   return `${instrument.n1} nodes, ${instrument.strategy}${engine}`;
 }
 
-// One Library entry as a miniature print: series line (kind and number left,
+// One Saved-tab entry as a miniature print: series line (kind and number left,
 // date right), wide-caps title, data lines, then a ruled footer of actions.
 function libraryItem(item, series, metaLines, actions) {
   const li = document.createElement('li');
@@ -2155,18 +2155,21 @@ function wireTabs() {
   });
 }
 
-// Sub-tabs within the Parameters tab: each .subtab-btn shows the
-// #params-<data-subtab> panel and hides its siblings.
-function wireParamsSubtabs() {
-  const buttons = document.querySelectorAll('.subtab-btn');
-  buttons.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      buttons.forEach((b) => {
-        b.classList.toggle('active', b === btn);
-        document.getElementById(`params-${b.dataset.subtab}`).hidden = b !== btn;
+// Sub-tabs within a tab (Parameters, Saved): each .subtab-btn shows the
+// panel whose id is its data-subtab, and hides those of the other buttons in
+// the same .subtabs bar.
+function wireSubtabs() {
+  for (const bar of document.querySelectorAll('.subtabs')) {
+    const buttons = bar.querySelectorAll('.subtab-btn');
+    buttons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        buttons.forEach((b) => {
+          b.classList.toggle('active', b === btn);
+          document.getElementById(b.dataset.subtab).hidden = b !== btn;
+        });
       });
     });
-  });
+  }
 }
 
 // AR mode (ar-mode.js) is a separate ES module, loaded lazily via dynamic
@@ -2237,7 +2240,7 @@ function wireMotionMode() {
 async function wireControls() {
   wireAudioUnlock();
   wireTabs();
-  wireParamsSubtabs();
+  wireSubtabs();
   wireLibrary();
   wireARMode();
   wireFullscreenMode();
