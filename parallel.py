@@ -177,7 +177,7 @@ DO_NORM = False
 # sparse
 SPARSIFY = False
 SOFT_SPARSE = False
-SPARSITY_LOSS_COEFF = 0
+SPARSITY_LOSS_COEFF = 0.1
 N_TO_KEEP = 128
 
 # soft sparsity (SPARSIFY = False only).  SPARSITY_PENALTY picks the penalty
@@ -213,7 +213,7 @@ MAX_NORM_BEFORE_LOSS = False
 # entropy_deficit), which pushes the target/recon spectrogram residual
 # toward unstructured, uniform noise, regardless of its scale -- ported
 # from jax_ae.py's --information-coeff. 0 disables it entirely.
-INFORMATION_COEFF = 1
+INFORMATION_COEFF = 0
 
 FILTER_SIZE = 256
 
@@ -1423,6 +1423,8 @@ class InstrumentAutoencoder(nn.Module):
 
         excitation_mix, bow_tension = self.compute_excitation(latents)
 
+        resonances = []
+
         for layer in self.hyper_networks:
 
             params: InstrumentDefinitionTensors = layer.forward(latents)
@@ -1430,6 +1432,7 @@ class InstrumentAutoencoder(nn.Module):
             params.bow_tension = bow_tension
             diff = 1 - self.hyper_params.base_resonance
             params.damping = self.hyper_params.base_resonance + (damping_nonlinearity(params.damping) * diff * 0.9998)
+            resonances.append(params.damping)
             # params.mass = 1e-5 + F.softplus(params.mass)
             # params.mass = torch.abs(params.mass)
 
@@ -1479,6 +1482,11 @@ class InstrumentAutoencoder(nn.Module):
             mixed = tm * self.wet_dry.forward(latents)[:, 0, None, None]
 
         mixed = mixed * self.final_gain
+
+        # the last forward pass's per-node resonance (before damp_mod), all
+        # layers, (batch, n_layers * n_nodes, 1), for logging only -- see
+        # resonance_stats
+        self.last_resonances = torch.cat(resonances, dim=1).detach()
 
         return cs, mixed
 
@@ -1753,6 +1761,16 @@ def sparsity_penalty(x: torch.Tensor) -> torch.Tensor:
     if SPARSITY_PENALTY == 'l0':
         return l0_norm(x)
     raise ValueError(f'unknown SPARSITY_PENALTY {SPARSITY_PENALTY!r}')
+
+
+def resonance_stats(damping: torch.Tensor) -> dict:
+    """mean/min/max of the per-control-frame decay multiplier, as floats"""
+    d = damping.detach()
+    return dict(mean=d.mean().item(), min=d.min().item(), max=d.max().item())
+
+
+def format_resonance_stats(s: dict) -> str:
+    return f'res mean/min/max {s["mean"]:.4f}/{s["min"]:.4f}/{s["max"]:.4f}'
 
 
 def l1_norm(x: torch.Tensor) -> torch.Tensor:
@@ -2481,7 +2499,7 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def dense_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """a: the target, b: the reconstruction, each (batch, 1, n_samples)"""
 
-    # base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.1
+    # base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.01
     base_loss = 0
 
     # a = flattened_multiband_spectrogram(
@@ -3088,7 +3106,9 @@ def real_example_loss(model: 'InstrumentAutoencoder', batch: torch.Tensor) -> Tu
         + (sparsity_penalty(control_signal) * SPARSITY_LOSS_COEFF * sparsity_coeff) \
         + (info_loss * INFORMATION_COEFF)
     sparsity = (control_signal > 0).sum() / control_signal.numel()
-    return loss, dict(control_signal=control_signal, recon=recon, info_loss=info_loss, sparsity=sparsity)
+    return loss, dict(
+        control_signal=control_signal, recon=recon, info_loss=info_loss, sparsity=sparsity,
+        resonance=resonance_stats(model.last_resonances))
 
 
 def make_synthetic_example(model: 'InstrumentAutoencoder', batch_size: int, device) -> dict:
@@ -3215,6 +3235,7 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_
         print(
             guard.step, loss.item(), out['sparsity'].item(),
             'info', out['info_loss'].item(),
+            format_resonance_stats(out['resonance']),
             'real_norm', avg_norm(batch).item(),
             'recon_norm', avg_norm(recon).item(),
             guard.format_diagnostics())
@@ -3303,6 +3324,7 @@ def self_supervised(
             'param', param_loss.item(),
             'sparsity', real['sparsity'].item(),
             'real_info', real['info_loss'].item(),
+            format_resonance_stats(real['resonance']),
             'synth_info', synth['synth_info_loss'].item(),
             'real_norm', avg_norm(batch).item(),
             'recon_norm', avg_norm(recon).item(),
@@ -3422,7 +3444,9 @@ def overfit_autoencoder(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: 
 
         sparsity = (control_signal > 0).sum() / control_signal.numel()
         info_loss = information_loss(target, recon)
-        print(sparsity.item(), 'info', info_loss.item())
+        print(
+            sparsity.item(), 'info', info_loss.item(),
+            format_resonance_stats(resonance_stats(model.last_resonances)))
 
         # if we are "hard" sparsifying, then don't bother with sparsity loss
         sparsity_coeff = 0 if SPARSIFY else 1

@@ -490,8 +490,7 @@ class PhysicsGuesser(eqx.Module):
             self.attention_exponent = attention.exponent
             head_in = hidden + 1
 
-        n_pairs = n_nodes * (n_nodes - 1) // 2
-        global_out = n_nodes * dim + n_pairs + n_nodes + n_nodes + n_nodes + 1
+        global_out = n_global_params(n_nodes, dim)
         self.global_head = eqx.nn.MLP(head_in, global_out, width_size=hidden, depth=2, key=keys[-2])
         self.force_head = eqx.nn.Conv1d(head_in, n_nodes, 1, key=keys[-1])
 
@@ -517,44 +516,112 @@ class PhysicsGuesser(eqx.Module):
             x, log_level = self.attention(spec)
             g = self.global_head(jnp.concatenate([jnp.mean(x, axis=-1), pooled_log_level(log_level)[None]]))
             x = jnp.concatenate([x, log_level[None]], axis=0)
-        n, d = self.n_nodes, self.dim
-        n_pairs = n * (n - 1) // 2
-
-        i = 0
-        positions = g[i:i + n * d].reshape(n, d); i += n * d
-
-        lo, hi = self.stiffness_range
-        stiff_flat = lo + jax.nn.sigmoid(g[i:i + n_pairs]) * (hi - lo); i += n_pairs
-
-        lo, hi = self.mass_range
-        mass = lo + jax.nn.sigmoid(g[i:i + n]) * (hi - lo); i += n
-
-        lo, hi = self.anchor_range
-        anchor_k = lo + jax.nn.sigmoid(g[i:i + n]) * (hi - lo); i += n
-
-        damping = damping_from_unit_interval(jax.nn.sigmoid(g[i]), self.damping_range); i += 1
-
-        radius = log_uniform_interval(jax.nn.sigmoid(g[i:i + n]), self.radius_range); i += n
-
-        stiffness = jnp.zeros((n, n))
-        iu = jnp.triu_indices(n, k=1)
-        stiffness = stiffness.at[iu].set(stiff_flat)
-        stiffness = stiffness + stiffness.T
-
         forces_ctrl = jnp.tanh(self.force_head(x))  # (n, n_frames)
-        forces = jnp.repeat(forces_ctrl, self.hop_length, axis=-1)
-        pad = self.n_samples - forces.shape[-1]
-        forces = forces[:, :self.n_samples] if pad <= 0 else jnp.pad(forces, ((0, 0), (0, pad)))
+        return decode_params(
+            g, forces_ctrl, self.n_nodes, self.dim, self.hop_length, self.n_samples,
+            self.stiffness_range, self.mass_range, self.anchor_range, self.damping_range, self.radius_range)
 
-        return PhysicalParams(
-            positions=positions,
-            stiffness=stiffness,
-            mass=mass,
-            anchor_k=anchor_k,
-            damping=damping,
-            radius=radius,
-            forces=forces.T,
-        )
+
+def n_global_params(n_nodes: int, dim: int) -> int:
+    """positions, pairwise stiffness, mass, anchor_k, radius, damping"""
+    n_pairs = n_nodes * (n_nodes - 1) // 2
+    return n_nodes * dim + n_pairs + n_nodes + n_nodes + n_nodes + 1
+
+
+def decode_params(
+        g: jnp.ndarray, forces_ctrl: jnp.ndarray, n: int, d: int, hop_length: int, n_samples: int,
+        stiffness_range, mass_range, anchor_range, damping_range, radius_range) -> PhysicalParams:
+    """Maps an unconstrained vector `g` (see `n_global_params`) into the
+    stable parameter ranges, and a frame-rate control signal `forces_ctrl`
+    (n, n_frames) to a sample-rate force, held for `hop_length` samples per
+    frame and cropped/zero-padded to `n_samples`."""
+    n_pairs = n * (n - 1) // 2
+
+    i = 0
+    positions = g[i:i + n * d].reshape(n, d); i += n * d
+
+    lo, hi = stiffness_range
+    stiff_flat = lo + jax.nn.sigmoid(g[i:i + n_pairs]) * (hi - lo); i += n_pairs
+
+    lo, hi = mass_range
+    mass = lo + jax.nn.sigmoid(g[i:i + n]) * (hi - lo); i += n
+
+    lo, hi = anchor_range
+    anchor_k = lo + jax.nn.sigmoid(g[i:i + n]) * (hi - lo); i += n
+
+    damping = damping_from_unit_interval(jax.nn.sigmoid(g[i]), damping_range); i += 1
+
+    radius = log_uniform_interval(jax.nn.sigmoid(g[i:i + n]), radius_range); i += n
+
+    stiffness = jnp.zeros((n, n))
+    iu = jnp.triu_indices(n, k=1)
+    stiffness = stiffness.at[iu].set(stiff_flat)
+    stiffness = stiffness + stiffness.T
+
+    forces = jnp.repeat(forces_ctrl, hop_length, axis=-1)
+    pad = n_samples - forces.shape[-1]
+    forces = forces[:, :n_samples] if pad <= 0 else jnp.pad(forces, ((0, 0), (0, pad)))
+
+    return PhysicalParams(
+        positions=positions,
+        stiffness=stiffness,
+        mass=mass,
+        anchor_k=anchor_k,
+        damping=damping,
+        radius=radius,
+        forces=forces.T,
+    )
+
+
+# ---------------------------------------------------------------------------
+# overfit mode: no network, the physical parameters themselves are the
+# trainable leaves, fit by gradient descent to a single real recording
+
+class DirectParams(eqx.Module):
+    g: jnp.ndarray            # (n_global_params,) unconstrained, see `decode_params`
+    forces_ctrl: jnp.ndarray  # (n_nodes, n_frames) one control value per hop
+    n_nodes: int = eqx.field(static=True)
+    dim: int = eqx.field(static=True)
+    n_samples: int = eqx.field(static=True)
+    hop_length: int = eqx.field(static=True)
+    stiffness_range: Tuple[float, float] = eqx.field(static=True)
+    mass_range: Tuple[float, float] = eqx.field(static=True)
+    anchor_range: Tuple[float, float] = eqx.field(static=True)
+    damping_range: Tuple[float, float] = eqx.field(static=True)
+    radius_range: Tuple[float, float] = eqx.field(static=True)
+
+    def __init__(self, n_nodes, dim, n_samples, hop_length, cfg, key, force_init_std: float = 0.01):
+        k_g, k_pos, k_force = jax.random.split(key, 3)
+        # small noise around each range's midpoint, just to break symmetry
+        # between nodes; positions spread over the same [-1, 1] cube the
+        # random geometry flavor uses
+        g = jax.random.normal(k_g, (n_global_params(n_nodes, dim),)) * 0.1
+        g = g.at[:n_nodes * dim].set(jax.random.uniform(k_pos, (n_nodes * dim,), minval=-1.0, maxval=1.0))
+        self.g = g
+        # unbounded (no tanh, unlike the guesser): there's no output gain, so
+        # the forces alone have to reach the recording's level
+        n_frames = -(-n_samples // hop_length)
+        self.forces_ctrl = jax.random.normal(k_force, (n_nodes, n_frames)) * force_init_std
+
+        self.n_nodes, self.dim = n_nodes, dim
+        self.n_samples, self.hop_length = n_samples, hop_length
+        self.stiffness_range = cfg.stiffness_range
+        self.mass_range = cfg.mass_range
+        self.anchor_range = cfg.anchor_range
+        self.damping_range = cfg.damping_range
+        self.radius_range = cfg.radius_range
+
+    def __call__(self) -> PhysicalParams:
+        return decode_params(
+            self.g, self.forces_ctrl, self.n_nodes, self.dim, self.hop_length, self.n_samples,
+            self.stiffness_range, self.mass_range, self.anchor_range, self.damping_range, self.radius_range)
+
+
+def load_musicnet_segment(n_samples: int, sample_rate: int) -> np.ndarray:
+    # imported lazily: only overfit mode needs the dataset
+    from hyper_rnn import batch_stream
+    audio = np.asarray(next(iter(batch_stream('overfit', 1, n_samples, sample_rate))))[0]
+    return max_norm(audio).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -584,6 +651,11 @@ def make_loss_fn(model_apply, input_feature_fn, loss_feature_fns):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--mode', choices=['train', 'overfit'], default='train',
+                        help="'train': the guesser network on random synthetic examples.  'overfit': no "
+                             'network; fit one set of physical parameters (and a per-hop control force '
+                             'per node) directly to a single random MusicNet segment')
+    parser.add_argument('--force-init-std', type=float, default=0.01, help='overfit only')
     parser.add_argument('--batch-size', type=int, default=8)
     parser.add_argument('--n-nodes', type=int, default=12)
     parser.add_argument('--dim', type=int, default=3)
@@ -607,7 +679,7 @@ def main():
     parser.add_argument('--hidden-channels', type=int, default=32)
     parser.add_argument('--n-conv-layers', type=int, default=3)
     add_attention_arguments(parser)
-    parser.add_argument('--lr', type=float, default=1e-3)
+    parser.add_argument('--lr', type=float, default=None, help='default 1e-3 (train), 1e-2 (overfit)')
     parser.add_argument('--log-every', type=int, default=25)
     parser.add_argument('--sample-every', type=int, default=1, help='log audio to conjure every N steps')
     parser.add_argument('--seed', type=int, default=0)
@@ -615,6 +687,8 @@ def main():
     parser.add_argument('--conjure-port', type=int, default=9998)
     parser.add_argument('--wipe-conjure-data', action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
+    if args.lr is None:
+        args.lr = 1e-2 if args.mode == 'overfit' else 1e-3
 
     collection = LmdbCollection(path=args.conjure_collection)
     if args.wipe_conjure_data:
@@ -659,6 +733,11 @@ def main():
 
     key = jax.random.key(args.seed)
     key, model_key = jax.random.split(key)
+
+    if args.mode == 'overfit':
+        overfit(args, cfg, n_nodes, loss_feature_fns, true_audio_logger, pred_audio_logger, model_key)
+        return
+
     model = PhysicsGuesser(
         n_mels=args.n_mels, n_nodes=n_nodes, dim=args.dim,
         n_samples=args.n_samples, hop_length=args.hop_length,
@@ -693,6 +772,44 @@ def main():
             true_audio_logger(max_norm(np.asarray(true_audio[0])))
             pred_audio_logger(max_norm(np.asarray(pred_audio[0])))
 
+
+def overfit(args, cfg, n_nodes, loss_feature_fns, true_audio_logger, pred_audio_logger, key):
+    target = jnp.asarray(load_musicnet_segment(args.n_samples, args.sample_rate))
+    true_audio_logger(np.asarray(target))
+
+    model = DirectParams(n_nodes, args.dim, args.n_samples, args.hop_length, cfg, key, args.force_init_std)
+    optimizer = optax.adam(args.lr)
+    opt_state = optimizer.init(eqx.filter(model, eqx.is_array))
+
+    target_features = [fn(target) for fn in loss_feature_fns]
+
+    def loss_fn(model):
+        pred_audio = simulate(model(), fixed_mask=None)
+        loss = sum(
+            jnp.mean(jnp.abs(t - fn(pred_audio)))
+            for t, fn in zip(target_features, loss_feature_fns))
+        return loss, pred_audio
+
+    @eqx.filter_jit
+    def train_step(model, opt_state):
+        (loss, pred_audio), grads = eqx.filter_value_and_grad(loss_fn, has_aux=True)(model)
+        updates, opt_state = optimizer.update(grads, opt_state, model)
+        model = eqx.apply_updates(model, updates)
+        return model, opt_state, loss, pred_audio
+
+    print(f'jax backend: {jax.default_backend()}, devices: {jax.devices()}')
+    print(f'overfitting one MusicNet segment: n_nodes={n_nodes} dim={args.dim} n_samples={args.n_samples}')
+
+    for step in itertools.count(1):
+        model, opt_state, loss, pred_audio = train_step(model, opt_state)
+
+        if step % args.log_every == 0 or step == 1:
+            params = model()
+            print(f'step {step:5d} loss {float(loss):.5f} '
+                  f'pred peak {float(jnp.abs(pred_audio).max()):.4f} damping {float(params.damping):.5f}')
+
+        if step % args.sample_every == 0:
+            pred_audio_logger(max_norm(np.asarray(pred_audio)))
 
 if __name__ == '__main__':
     main()
