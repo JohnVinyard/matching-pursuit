@@ -6,12 +6,14 @@ let convolverNode = null;
 let dryGain = null;
 let wetGain = null;
 
+const DEFAULT_EXCITATION_MODE = 'impulse'; // strike/pluck
+
 const state = {
-  n1: 8,
-  n2: 8,
+  n1: 16,
+  n2: 16,
   sparsity: 0.5,
   strategy: 'random',
-  excitationMode: 'sustained',
+  excitationMode: DEFAULT_EXCITATION_MODE,
   pulseRate: 100,
   // mirrors of the masterGain/modDepth AudioParams, whose own .value is
   // stale until the (possibly suspended) context next renders
@@ -689,7 +691,7 @@ function syncExcitationModeUI() {
   if (resonator) {
     state.excitationMode = 'learned';
   } else if (state.excitationMode === 'learned') {
-    state.excitationMode = 'sustained';
+    state.excitationMode = DEFAULT_EXCITATION_MODE;
   }
   if (select) {
     select.value = state.excitationMode;
@@ -2284,6 +2286,8 @@ async function wireControls() {
   // doesn't exist until ensureAudio() runs at the end of this function;
   // see the `loadedShare` branch there) from a shared link, if one was parsed
   // at script load or fetched from its `uri`.
+  nodeCountSelect.value = state.n1;
+  excitationModeSelect.value = state.excitationMode;
   if (loadedShare) {
     syncControlsFromShare(loadedShare);
   }
