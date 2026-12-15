@@ -2044,16 +2044,16 @@ function updateMarkerRow(selector, weights) {
 // independently, so no extra audio graph nodes are needed.
 let scopeMode = 'waveform';
 
-// The scope sits in a paper "print" frame in both colour schemes, so it uses
-// the fixed palette rather than theme colours.
-const SCOPE_PAPER = [0xef, 0xe4, 0xcc]; // --paper
-const SCOPE_INK = [0x0f, 0x5e, 0x86]; // --petrol
+// A theme colour (a hex custom property in index.html) as [r, g, b].
+function themeColor(name) {
+  const hex = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const v = parseInt(hex.slice(1), 16);
+  return [v >> 16, (v >> 8) & 255, v & 255];
+}
 
 function clearScope() {
   const canvas = document.getElementById('scope');
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = `rgb(${SCOPE_PAPER})`;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
 }
 
 function setScopeMode(mode) {
@@ -2067,28 +2067,38 @@ function setScopeMode(mode) {
 // strip at the bottom.
 const SPECTROGRAM_MIN_FREQ = 20;
 
-function freqBinColor(value) {
-  // 0 -> paper, 255 -> petrol; a single-hue intensity ramp
-  const t = value / 255;
-  const [r, g, b] = SCOPE_PAPER.map((p, i) => Math.round(p + t * (SCOPE_INK[i] - p)));
-  return `rgb(${r},${g},${b})`;
-}
+// Draws the output behind the page header. The canvas is transparent wherever
+// there's no signal, so silence leaves the header clean; how faint the whole
+// thing is comes from #scope's CSS opacity.
+const SCOPE_MAX_DPR = 2;
+const SCOPE_SILENT_PEAK = 0.004; // waveforms below this fade out
 
 function drawScope() {
   const canvas = document.getElementById('scope');
   canvasCtx = canvas.getContext('2d');
-  const w = canvas.width;
-  const h = canvas.height;
   const timeData = new Float32Array(analyser.fftSize);
   const freqData = new Uint8Array(analyser.frequencyBinCount);
   const logMin = Math.log10(SPECTROGRAM_MIN_FREQ);
+  let dpr = 1;
+
+  new ResizeObserver(() => {
+    dpr = Math.min(SCOPE_MAX_DPR, window.devicePixelRatio || 1);
+    canvas.width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+    canvas.height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  }).observe(canvas);
 
   function drawWaveformFrame() {
+    const w = canvas.width;
+    const h = canvas.height;
     analyser.getFloatTimeDomainData(timeData);
-    canvasCtx.fillStyle = `rgb(${SCOPE_PAPER})`;
-    canvasCtx.fillRect(0, 0, w, h);
-    canvasCtx.lineWidth = 2;
-    canvasCtx.strokeStyle = `rgb(${SCOPE_INK})`;
+    canvasCtx.clearRect(0, 0, w, h);
+    let peak = 0;
+    for (const v of timeData) peak = Math.max(peak, Math.abs(v));
+    if (peak < 1e-5) return;
+    canvasCtx.globalAlpha = Math.min(1, peak / SCOPE_SILENT_PEAK);
+    canvasCtx.lineWidth = 2 * dpr;
+    canvasCtx.lineJoin = 'round';
+    canvasCtx.strokeStyle = `rgb(${themeColor('--scope-ink')})`;
     canvasCtx.beginPath();
     for (let i = 0; i < timeData.length; i++) {
       const x = (i / timeData.length) * w;
@@ -2097,38 +2107,30 @@ function drawScope() {
       else canvasCtx.lineTo(x, y);
     }
     canvasCtx.stroke();
-  }
-
-  function drawFreqGridlines(nyquist, logMax) {
-    canvasCtx.font = '600 20px Archivo, system-ui, sans-serif';
-    for (const f of [100, 1000, 10000]) {
-      if (f >= nyquist) continue;
-      const t = (Math.log10(f) - logMin) / (logMax - logMin);
-      const y = (1 - t) * (h - 1);
-      canvasCtx.strokeStyle = 'rgba(29,27,25,0.2)';
-      canvasCtx.beginPath();
-      canvasCtx.moveTo(0, y);
-      canvasCtx.lineTo(w, y);
-      canvasCtx.stroke();
-      canvasCtx.fillStyle = 'rgba(29,27,25,0.7)';
-      canvasCtx.fillText(f >= 1000 ? `${f / 1000} KHZ` : `${f} HZ`, 8, y - 4);
-    }
+    canvasCtx.globalAlpha = 1;
   }
 
   function drawSpectrogramFrame() {
+    const w = canvas.width;
+    const h = canvas.height;
     analyser.getByteFrequencyData(freqData);
-    // scroll existing image 1px left, then paint a fresh rightmost column
-    canvasCtx.drawImage(canvas, -1, 0);
+    // scroll the existing image left ('copy' replaces rather than blends, so
+    // transparent pixels stay transparent), then paint a fresh right edge
+    const step = Math.max(1, Math.round(dpr));
+    canvasCtx.globalCompositeOperation = 'copy';
+    canvasCtx.drawImage(canvas, -step, 0);
+    canvasCtx.globalCompositeOperation = 'source-over';
+    const [r, g, b] = themeColor('--scope-ink');
     const nyquist = audioCtx.sampleRate / 2;
     const logMax = Math.log10(nyquist);
+    const column = canvasCtx.createImageData(step, h);
     for (let y = 0; y < h; y++) {
       const t = 1 - y / (h - 1);
       const freq = Math.pow(10, logMin + t * (logMax - logMin));
       const bin = Math.min(freqData.length - 1, Math.round((freq / nyquist) * (freqData.length - 1)));
-      canvasCtx.fillStyle = freqBinColor(freqData[bin]);
-      canvasCtx.fillRect(w - 1, y, 1, 1);
+      for (let x = 0; x < step; x++) column.data.set([r, g, b, freqData[bin]], (y * step + x) * 4);
     }
-    drawFreqGridlines(nyquist, logMax);
+    canvasCtx.putImageData(column, w - step, 0);
   }
 
   function draw() {
@@ -2316,7 +2318,10 @@ async function wireControls() {
   scopeModeBtn.addEventListener('click', () => {
     const next = scopeMode === 'waveform' ? 'spectrogram' : 'waveform';
     setScopeMode(next);
-    scopeModeBtn.textContent = next === 'waveform' ? 'Spectrogram' : 'Waveform';
+    scopeModeBtn.dataset.mode = next;
+    const label = next === 'waveform' ? 'Show spectrogram' : 'Show waveform';
+    scopeModeBtn.title = label;
+    scopeModeBtn.setAttribute('aria-label', label);
   });
 
   randomizeBtn.addEventListener('click', () => {
