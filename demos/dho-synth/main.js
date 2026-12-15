@@ -2215,6 +2215,17 @@ function wireFullscreenMode() {
   });
 }
 
+// Whether to offer motion mode. Desktop browsers expose the motion APIs even
+// with no sensors behind them, and iOS won't deliver a reading to probe for
+// until permission is granted, so go by the device instead: its primary input
+// is touch (a phone or tablet, not a laptop with a touchscreen), and the page
+// is served securely, without which browsers withhold the sensors.
+function motionModeAvailable() {
+  return window.isSecureContext
+    && 'DeviceMotionEvent' in window
+    && window.matchMedia('(pointer: coarse)').matches;
+}
+
 // Motion mode (motion-mode.js, on top of the instrument-agnostic
 // motion-input.js) plays the phone like a drumstick: pointing selects a
 // layer-1 node, a downward flick strikes it, holding the screen sustains.
@@ -2226,6 +2237,7 @@ function wireMotionMode() {
   const exitBtn = document.getElementById('motion-exit');
   let motionModule = null;
 
+  enterBtn.hidden = !motionModeAvailable(); // hidden in the markup until known
   enterBtn.addEventListener('click', async () => {
     overlay.hidden = false;
     motionModule = motionModule || await import('./motion-mode.js');
