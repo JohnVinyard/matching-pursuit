@@ -2518,8 +2518,8 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def dense_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """a: the target, b: the reconstruction, each (batch, 1, n_samples)"""
 
-    base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.01
-    # base_loss = 0
+    # base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.01
+    base_loss = 0
 
     # a = flattened_multiband_spectrogram(
     #     a, {'xs': (64, 16)}, smallest_band_size=512)

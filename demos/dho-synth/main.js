@@ -932,6 +932,9 @@ function currentInputGainDb() {
   return slider ? parseFloat(slider.value) : 0;
 }
 
+// Not wired to any button for now: larger instruments make impractically long
+// links (~42K characters at 64x64). Still callable from the console, and
+// links it has already produced still load (see shareParam).
 function buildShareUrl() {
   const bytes = encodeShareState();
   if (!bytes) return null;
@@ -1962,17 +1965,12 @@ function renderNodeTable(container, title, nodeParams, showFilter) {
     </table>`;
 }
 
-// Matrices up to this many columns render as a table of numbers; wider
-// ones as a colour-only heatmap that scales to the panel width (values on
-// hover), since dozens of columns of numbers can't fit or be read anyway.
-const MATRIX_NUMERIC_MAX_COLS = 16;
-
 // Style-guide data colours, mixed into the page ground so the ramp works in
 // both colour schemes: a range spanning zero is diverging (vermilion below,
-// petrol above), otherwise sequential ground -> petrol. `strength` caps the
-// mix -- kept low behind numbers so the ink stays readable, higher for the
-// colour-only heatmap.
-function matrixCellColor(v, lo, hi, strength = 0.55) {
+// petrol above), otherwise sequential ground -> petrol.
+const MATRIX_MAX_MIX = 0.9; // how far the extremes go toward the pure colour
+
+function matrixCellColor(v, lo, hi) {
   let t;
   let hue = '--petrol';
   if (lo < 0 && hi > 0) {
@@ -1981,47 +1979,34 @@ function matrixCellColor(v, lo, hi, strength = 0.55) {
   } else {
     t = (v - lo) / (hi - lo);
   }
-  const pct = Math.round(Math.min(1, Math.max(0, t)) * strength * 100);
+  const pct = Math.round(Math.min(1, Math.max(0, t)) * MATRIX_MAX_MIX * 100);
   return `color-mix(in oklab, var(${hue}) ${pct}%, var(--bg))`;
 }
 
-function renderMatrix(container, title, matrix, lo, hi, decimals = 2) {
+// A routing matrix as a colour-only heatmap (row = target node, column =
+// source node), scaled to the panel width; each cell's tooltip spells out
+// its nodes and value.
+function renderMatrix(container, title, matrix, [source, target], lo, hi, decimals = 2) {
   const cols = matrix[0]?.length ?? 0;
-  if (cols > MATRIX_NUMERIC_MAX_COLS) {
-    const cells = matrix
-      .map((row, k) => row
-        .map((v, j) => `<div style="background:${matrixCellColor(v, lo, hi, 0.9)}" title="[${k}, ${j}] ${v.toFixed(decimals)}"></div>`)
-        .join(''))
-      .join('');
-    container.innerHTML = `
-      <h3>${title}</h3>
-      <div class="matrix-heatmap" style="grid-template-columns:repeat(${cols}, 1fr)">${cells}</div>
-      <div class="matrix-legend">${lo.toFixed(2)} <span style="background:linear-gradient(to right, ${
-        [0, 0.25, 0.5, 0.75, 1].map((t) => matrixCellColor(lo + t * (hi - lo), lo, hi, 0.9)).join(', ')
-      })"></span> ${hi.toFixed(2)}</div>`;
-    return;
-  }
   const cells = matrix
-    .map((row) => `
-      <tr>${row
-        .map((v) => `<td style="background:${matrixCellColor(v, lo, hi)}">${v.toFixed(decimals)}</td>`)
-        .join('')}</tr>`)
+    .map((row, k) => row
+      .map((v, j) => `<div style="background:${matrixCellColor(v, lo, hi)}" title="${source} node ${j} → ${target} node ${k}: ${v.toFixed(decimals)}"></div>`)
+      .join(''))
     .join('');
+  const stops = [0, 0.25, 0.5, 0.75, 1].map((t) => matrixCellColor(lo + t * (hi - lo), lo, hi));
   container.innerHTML = `
     <h3>${title}</h3>
-    <div class="matrix-scroll">
-      <table class="matrix">
-        <tbody>${cells}</tbody>
-      </table>
-    </div>`;
+    <div class="matrix-heatmap" style="grid-template-columns:repeat(${cols}, 1fr)">${cells}</div>
+    <div class="matrix-legend">${lo.toFixed(2)} <span style="background:linear-gradient(to right, ${stops.join(', ')})"></span> ${hi.toFixed(2)}</div>`;
 }
 
 function renderParamsPanel(params) {
-  renderNodeTable(document.getElementById('layer1Table'), 'Layer 1 (input / modulator)', params.layer1, true);
-  renderNodeTable(document.getElementById('layer2Table'), 'Layer 2 (output / carrier)', params.layer2, true);
-  renderMatrix(document.getElementById('tensionRouterGrid'), 'Tension router (row=layer2 node, col=layer1 node)', params.tensionRouter, ...TENSION_ROUTER_RANGE, 4);
-  renderMatrix(document.getElementById('forceRouter1Grid'), 'Force router, layer 1 self-routing (row=target node, col=source node)', params.forceRouter1, 0, 1.4);
-  renderMatrix(document.getElementById('forceRouter2Grid'), 'Force router, layer 1 -> layer 2 (row=layer2 node, col=layer1 node)', params.forceRouter2, 0, 1.4);
+  const byId = (id) => document.getElementById(id);
+  renderNodeTable(byId('layer1Table'), 'Layer 1', params.layer1, true);
+  renderNodeTable(byId('layer2Table'), 'Layer 2', params.layer2, true);
+  renderMatrix(byId('tensionRouterGrid'), 'Tension router', params.tensionRouter, ['Layer 1', 'layer 2'], ...TENSION_ROUTER_RANGE, 4);
+  renderMatrix(byId('forceRouter1Grid'), 'Force router, layer 1 self-routing', params.forceRouter1, ['Layer 1', 'layer 1'], 0, 1.4);
+  renderMatrix(byId('forceRouter2Grid'), 'Force router, layer 1 → layer 2', params.forceRouter2, ['Layer 1', 'layer 2'], 0, 1.4);
 }
 
 function renderReverbInfo() {
@@ -2275,7 +2260,6 @@ async function wireControls() {
   const excitationModeSelect = document.getElementById('excitationModeSelect');
   const pulseRateSlider = document.getElementById('pulseRateSlider');
   const pulseRateLabel = document.getElementById('pulseRateLabel');
-  const shareBtn = document.getElementById('shareBtn');
 
   // a `uri=` instrument is still being fetched: the page is disabled
   // behind the loading overlay (see showShareLoading) until it settles, and
@@ -2291,24 +2275,6 @@ async function wireControls() {
   if (loadedShare) {
     syncControlsFromShare(loadedShare);
   }
-
-  shareBtn.addEventListener('click', async () => {
-    const url = buildShareUrl();
-    if (!url) {
-      shareBtn.textContent = 'Still loading';
-      setTimeout(() => { shareBtn.textContent = 'Share'; }, 1500);
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(url);
-      shareBtn.textContent = 'Link copied!';
-    } catch (err) {
-      window.prompt('Copy this link:', url);
-      shareBtn.textContent = 'Share';
-      return;
-    }
-    setTimeout(() => { shareBtn.textContent = 'Share'; }, 1500);
-  });
 
   syncSparsityUI();
   strategySelect.addEventListener('change', () => {
