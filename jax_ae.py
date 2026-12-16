@@ -710,6 +710,24 @@ def soft_ceiling(x: jnp.ndarray, ceiling: float, sharpness: float = TENSION_CEIL
     return x - jax.nn.softplus(sharpness * (x - ceiling)) / sharpness
 
 
+# `parallel.py`'s: the longest decay is this fraction of (1 - base_resonance)
+# below 1
+MIN_DAMPING_LOSS = 2e-4
+
+
+def log_space_damping(x: jnp.ndarray, base_resonance: float) -> jnp.ndarray:
+    """
+    `parallel.py`'s `compute_damping`, with its LOG_SPACE_DAMPING: unbounded
+    x -> the per-control-frame decay multiplier, increasing in x, from
+    base_resonance to 1 - (1 - base_resonance) * MIN_DAMPING_LOSS.  The
+    sigmoid interpolates log(1 - damping), the (log) fraction of amplitude
+    lost per frame, rather than damping itself, so long decays aren't all
+    squeezed into its upper tail: 0.95, 0.99 and 0.999 are at x ~ -0.6, 0.15
+    and 1.4, rather than 2.9, 4.6 and 7.1.
+    """
+    return 1 - (1 - base_resonance) * jnp.exp(jax.nn.sigmoid(x) * np.log(MIN_DAMPING_LOSS))
+
+
 class ParallelLayerHeads(eqx.Module):
     """
     One layer's `InstrumentHyperNetwork`, from `parallel.py`: everything that
@@ -751,10 +769,10 @@ class ParallelLayerHeads(eqx.Module):
             keys[1], n_nodes, weight_scale=4.,
             bias=jax.random.uniform(keys[9], (n_nodes,), minval=-3., maxval=3.))
         # likewise, each node's own decay, from ~0.07 (a click) to ~0.95 per
-        # control frame (rings for a few seconds)
+        # control frame (rings for a few seconds); see `log_space_damping`
         self.to_damping = head(
             keys[2], n_nodes, weight_scale=4.,
-            bias=jax.random.uniform(keys[10], (n_nodes,), minval=-3., maxval=3.))
+            bias=jax.random.uniform(keys[10], (n_nodes,), minval=-5.1, maxval=-0.6))
         self.to_gain = head(keys[3], n_nodes)
         # output gain starts at 1, not ~0 (+-0.03, either sign): for the last
         # layer that's immaterial (the event is unit-normed), but every
@@ -790,7 +808,7 @@ class ParallelLayerHeads(eqx.Module):
         return dict(
             mass=1e-5 + jnp.abs(self.to_mass(h)),
             log_tension=lo + jax.nn.sigmoid(self.to_tension(h)) * (hi - lo),
-            damping=base_resonance + jax.nn.sigmoid(self.to_damping(h)) * (1 - base_resonance) * 0.9998,
+            damping=log_space_damping(self.to_damping(h), base_resonance),
             gain=self.to_gain(h),
             output_gain=self.to_output_gain(h)[0],
             filter_taps=self.to_filters(h).reshape(n, self.n_filter_taps),

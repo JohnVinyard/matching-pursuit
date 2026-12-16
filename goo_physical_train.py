@@ -36,7 +36,7 @@ from conjure.logger import encode_audio
 
 from claude_jax_physical import build_mel_filterbank, make_mel_fn
 from goo_physical import (
-    FLAVORS, HF_GENERATORS, GooConfig, HFGenerator, Physics, damping_from_unit_interval,
+    FLAVORS, HF_GENERATORS, GooConfig, HFGenerator, Physics, add_wall_arguments, damping_from_unit_interval,
     log_uniform_interval, make_geometries, make_hf_generator, render, sample_geometry,
     sample_physics, stabilize,
 )
@@ -167,7 +167,10 @@ class GooAutoencoder(eqx.Module):
         return Guess(physics, hf_params, gain)
 
     def render(self, guess: Guess, key, fixed=None):
-        out = render(guess.physics, self.hf, guess.hf_params, key, self.cfg.block, fixed, self.cfg.restitution)
+        cfg = self.cfg
+        out = render(
+            guess.physics, self.hf, guess.hf_params, key, cfg.block, fixed,
+            cfg.restitution, cfg.wall, cfg.knee, cfg.wall_grad_clip)
         return out._replace(audio=out.audio * guess.gain, lf=out.lf * guess.gain, hf=out.hf * guess.gain)
 
 
@@ -199,7 +202,7 @@ def parse_args(argv=None):
     parser.add_argument('--n-nodes', type=int, default=16, help='rounded up to a grid, see goo_physical.Geometries')
     parser.add_argument('--dim', type=int, default=3)
     parser.add_argument('--block', type=int, default=8, help='physics runs at samplerate / block')
-    parser.add_argument('--restitution', type=float, default=0.5)
+    add_wall_arguments(parser)
     parser.add_argument('--hf', nargs='+', choices=HF_GENERATORS, default=['collision'],
                         help='high-frequency generator(s); several are summed')
     parser.add_argument('--n-modes', type=int, default=8, help="'collision': damped oscillators per node")
@@ -240,7 +243,8 @@ def build(args):
     geometries = make_geometries(args.n_nodes, args.dim)
     cfg = GooConfig(
         n_nodes=geometries.n_nodes, dim=args.dim, n_samples=args.n_samples, block=args.block,
-        sample_rate=args.samplerate, restitution=args.restitution, max_impulses=args.max_impulses,
+        sample_rate=args.samplerate, restitution=args.restitution,
+        wall=args.wall, knee=args.wall_knee, wall_grad_clip=args.wall_grad_clip, max_impulses=args.max_impulses,
         control_stride=args.hop // args.block)
 
     model_key, hf_key = jax.random.split(jax.random.key(args.seed))

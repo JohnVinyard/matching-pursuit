@@ -7,6 +7,7 @@ same (differentiable, jax.lax.scan-based) physics, and is trained purely on
 a mel-spectrogram loss between the two audios.
 """
 import argparse
+import functools
 import itertools
 import math
 from typing import NamedTuple, Optional, Tuple
@@ -37,13 +38,97 @@ class PhysicalParams(NamedTuple):
     anchor_k: jnp.ndarray    # (N,)
     damping: jnp.ndarray     # scalar in (0, 1)
     radius: jnp.ndarray      # (N,) each node is confined to a sphere of this
-                              # radius around its rest position; hitting the
-                              # wall reflects velocity (a hard, nonlinear
-                              # waveshaper). Large enough, this is a no-op.
+                              # radius around its rest position (see
+                              # `soft_wall` and `hard_wall`). Large enough,
+                              # this is a no-op.
     forces: jnp.ndarray      # (T, N) external force, applied along axis 0
 
 
-def simulate(params: PhysicalParams, fixed_mask: Optional[jnp.ndarray] = None, restitution: float = 0.5) -> jnp.ndarray:
+WALLS = ('soft', 'hard')
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1,))
+def clip_cotangent(carry, max_norm: float):
+    """The identity, but the gradient flowing back through it is rescaled to
+    a global norm of at most `max_norm`."""
+    return carry
+
+
+def _clip_cotangent_fwd(carry, max_norm):
+    return carry, None
+
+
+def _clip_cotangent_bwd(max_norm, _, g):
+    norm = jnp.sqrt(sum(jnp.sum(x ** 2) for x in g))
+    scale = jnp.minimum(1.0, max_norm / (norm + 1e-30))
+    return (tuple(x * scale for x in g),)
+
+
+clip_cotangent.defvjp(_clip_cotangent_fwd, _clip_cotangent_bwd)
+
+
+def soft_wall(disp, v, dist, normal, radius, knee: float):
+    """
+    Squash the displacement, dist -> dist / (1 + (dist / radius) ** knee) **
+    (1 / knee): nearly the identity well inside the sphere, saturating at its
+    surface. The radial velocity is scaled by the squash's slope (1 well
+    inside, 0 at the wall), so it can't build up against the wall.
+
+    Nothing rebounds: the wall absorbs energy, so loud motion saturates and
+    dies away quickly. In exchange, gradients don't blow up.
+    """
+    # log((dist / radius) ** knee + 1), computed so that it can't overflow
+    log_h = jax.nn.softplus(knee * jnp.log(dist / radius))
+    slope = jnp.exp(-(1 + 1 / knee) * log_h)
+    v_radial = jnp.sum(v * normal, axis=-1, keepdims=True)
+    return disp * jnp.exp(-log_h / knee), v - (1 - slope) * v_radial * normal
+
+
+def hard_wall(disp, v, dist, normal, radius, restitution: float):
+    """
+    Clamp any excess displacement back onto the sphere's surface and reflect
+    the outward-radial component of velocity. This is a hard nonlinearity
+    by design, meant to introduce buzzing/waveshaping-style distortion,
+    not physical realism. A perfectly elastic reflection (restitution
+    = 1) only corresponds to a real bounce when a node's per-step
+    velocity is small relative to the radius; when it's not (a fast
+    node against a small sphere), clamping to the boundary using only
+    the post-step position is a discretization artifact that actively
+    injects energy every bounce instead of conserving it, producing
+    runaway growth / undecaying sustain. Losing some energy on each
+    bounce (restitution < 1) reliably counteracts this, even in the
+    worst case (smallest radius, largest velocity kick) this file's
+    parameter ranges can produce.
+
+    Repeated bounces are chaotic: the audio stays bounded, but its gradient
+    can grow exponentially with time and overflow, hence `simulate`'s
+    `grad_clip`.
+    """
+    over = dist > radius
+    v_radial = jnp.sum(v * normal, axis=-1, keepdims=True)
+    v = jnp.where(over & (v_radial > 0), v - (1 + restitution) * v_radial * normal, v)
+    return jnp.where(over, normal * radius, disp), v
+
+
+def simulate(
+        params: PhysicalParams,
+        fixed_mask: Optional[jnp.ndarray] = None,
+        restitution: float = 0.5,
+        wall: str = 'soft',
+        knee: float = 8.0,
+        grad_clip: float = 0.01) -> jnp.ndarray:
+    """
+    wall: 'soft' (see `soft_wall`, uses `knee`) or 'hard' (see `hard_wall`,
+        uses `restitution` and `grad_clip`)
+    grad_clip: 'hard' only: the norm that the gradient with respect to the
+        (position, velocity) state is clipped to at every step of the
+        backward pass. The audio is unaffected, but the gradient is biased.
+        Clipping the final gradient instead doesn't work, since it has
+        already overflowed by then. <= 0 disables it
+    """
+    if wall not in WALLS:
+        raise ValueError(f'unknown wall {wall}')
+
     n_nodes, dim = params.positions.shape
     resting = params.positions[:, None, :] - params.positions[None, :, :]
     mass = params.mass[:, None]
@@ -53,6 +138,8 @@ def simulate(params: PhysicalParams, fixed_mask: Optional[jnp.ndarray] = None, r
     free = (~fixed_mask)[:, None]
 
     def step(carry, force_t):
+        if wall == 'hard' and grad_clip > 0:
+            carry = clip_cotangent(carry, grad_clip)
         x, v = carry
         current = x[:, None, :] - x[None, :, :]
         d = current - resting
@@ -63,20 +150,7 @@ def simulate(params: PhysicalParams, fixed_mask: Optional[jnp.ndarray] = None, r
         v = (v + acc) * params.damping * free
         x = x + v
 
-        # confine each node to a sphere around its rest position: clamp any
-        # excess displacement back onto the sphere's surface and reflect the
-        # outward-radial component of velocity. This is a hard nonlinearity
-        # by design, meant to introduce buzzing/waveshaping-style distortion,
-        # not physical realism. A perfectly elastic reflection (restitution
-        # = 1) only corresponds to a real bounce when a node's per-step
-        # velocity is small relative to the radius; when it's not (a fast
-        # node against a small sphere), clamping to the boundary using only
-        # the post-step position is a discretization artifact that actively
-        # injects energy every bounce instead of conserving it, producing
-        # runaway growth / undecaying sustain. Losing some energy on each
-        # bounce (restitution < 1) reliably counteracts this, even in the
-        # worst case (smallest radius, largest velocity kick) this file's
-        # parameter ranges can produce.
+        # confine each node to a sphere around its rest position
         disp = x - params.positions
         # jnp.linalg.norm has a NaN *gradient* at exactly-zero input (the
         # d/dx sqrt(sum(x^2)) = x/norm(x) formula is 0/0 there), and fixed
@@ -87,10 +161,11 @@ def simulate(params: PhysicalParams, fixed_mask: Optional[jnp.ndarray] = None, r
         # value afterwards.
         dist = jnp.sqrt(jnp.sum(disp ** 2, axis=-1, keepdims=True) + 1e-12)
         normal = disp / dist
-        over = dist > radius
-        x = params.positions + jnp.where(over, normal * radius, disp)
-        v_radial = jnp.sum(v * normal, axis=-1, keepdims=True)
-        v = jnp.where(over & (v_radial > 0), v - (1 + restitution) * v_radial * normal, v)
+        if wall == 'soft':
+            disp, v = soft_wall(disp, v, dist, normal, radius, knee)
+        else:
+            disp, v = hard_wall(disp, v, dist, normal, radius, restitution)
+        x = params.positions + disp
 
         # mix all nodes' velocity rather than reading a single fixed
         # "pickup" node: some geometries (e.g. string endpoints) pin
@@ -280,12 +355,13 @@ def make_true_batch(
         string_geom: Geometry,
         plate_geom: Geometry,
         flavor_names: Tuple[str, ...],
+        simulate_fn=simulate,
 ):
     keys = jax.random.split(key, batch_size)
 
     def one(k):
         params, fixed = sample_true_example(k, cfg, string_geom, plate_geom, flavor_names)
-        return simulate(params, fixed_mask=fixed)
+        return simulate_fn(params, fixed_mask=fixed)
 
     return jax.vmap(one)(keys)
 
@@ -631,7 +707,7 @@ def max_norm(audio: np.ndarray, epsilon: float = 1e-8) -> np.ndarray:
     return audio / (np.abs(audio).max() + epsilon)
 
 
-def make_loss_fn(model_apply, input_feature_fn, loss_feature_fns):
+def make_loss_fn(model_apply, input_feature_fn, loss_feature_fns, simulate_fn=simulate):
     """`input_feature_fn` is what the network hears (always the mel
     spectrogram); `loss_feature_fns` is a list of perceptual spaces the loss
     is computed in and summed over (e.g. just the mel spectrogram, just the
@@ -639,7 +715,7 @@ def make_loss_fn(model_apply, input_feature_fn, loss_feature_fns):
     def loss_fn(model, true_audio):
         mel_true = jax.vmap(input_feature_fn)(true_audio)
         pred_params = jax.vmap(model_apply, in_axes=(None, 0))(model, mel_true)
-        pred_audio = jax.vmap(lambda p: simulate(p, fixed_mask=None))(pred_params)
+        pred_audio = jax.vmap(lambda p: simulate_fn(p, fixed_mask=None))(pred_params)
         loss = sum(
             jnp.mean(jnp.abs(jax.vmap(fn)(true_audio) - jax.vmap(fn)(pred_audio)))
             for fn in loss_feature_fns
@@ -655,6 +731,14 @@ def main():
                         help="'train': the guesser network on random synthetic examples.  'overfit': no "
                              'network; fit one set of physical parameters (and a per-hop control force '
                              'per node) directly to a single random MusicNet segment')
+    parser.add_argument('--wall', choices=WALLS, default='soft',
+                        help="what confines each node to its sphere.  'soft': a smooth squash that absorbs energy.  "
+                             "'hard': a clamp and bounce, which rattles, but needs --wall-grad-clip to train")
+    parser.add_argument('--wall-knee', type=float, default=8.0,
+                        help="--wall soft only: how abruptly the squash sets in; lower also affects quieter motion")
+    parser.add_argument('--wall-grad-clip', type=float, default=0.01,
+                        help="--wall hard only: clip the state's gradient to this norm at every step of the "
+                             'backward pass; <= 0 disables it')
     parser.add_argument('--force-init-std', type=float, default=0.01, help='overfit only')
     parser.add_argument('--batch-size', type=int, default=8)
     parser.add_argument('--n-nodes', type=int, default=12)
@@ -731,11 +815,14 @@ def main():
         'hybrid': [mel_fn, spiking_fn],
     }[args.loss]
 
+    simulate_fn = functools.partial(
+        simulate, wall=args.wall, knee=args.wall_knee, grad_clip=args.wall_grad_clip)
+
     key = jax.random.key(args.seed)
     key, model_key = jax.random.split(key)
 
     if args.mode == 'overfit':
-        overfit(args, cfg, n_nodes, loss_feature_fns, true_audio_logger, pred_audio_logger, model_key)
+        overfit(args, cfg, n_nodes, loss_feature_fns, true_audio_logger, pred_audio_logger, model_key, simulate_fn)
         return
 
     model = PhysicsGuesser(
@@ -748,11 +835,11 @@ def main():
     optimizer = optax.adam(args.lr)
     opt_state = optimizer.init(eqx.filter(model, eqx.is_array))
 
-    loss_fn = make_loss_fn(lambda m, mel: m(mel), mel_fn, loss_feature_fns)
+    loss_fn = make_loss_fn(lambda m, mel: m(mel), mel_fn, loss_feature_fns, simulate_fn)
 
     @eqx.filter_jit
     def train_step(model, opt_state, key):
-        true_audio = make_true_batch(key, args.batch_size, cfg, string_geom, plate_geom, flavor_names)
+        true_audio = make_true_batch(key, args.batch_size, cfg, string_geom, plate_geom, flavor_names, simulate_fn)
         (loss, pred_audio), grads = eqx.filter_value_and_grad(loss_fn, has_aux=True)(model, true_audio)
         updates, opt_state = optimizer.update(grads, opt_state, model)
         model = eqx.apply_updates(model, updates)
@@ -773,7 +860,7 @@ def main():
             pred_audio_logger(max_norm(np.asarray(pred_audio[0])))
 
 
-def overfit(args, cfg, n_nodes, loss_feature_fns, true_audio_logger, pred_audio_logger, key):
+def overfit(args, cfg, n_nodes, loss_feature_fns, true_audio_logger, pred_audio_logger, key, simulate_fn=simulate):
     target = jnp.asarray(load_musicnet_segment(args.n_samples, args.sample_rate))
     true_audio_logger(np.asarray(target))
 
@@ -784,7 +871,7 @@ def overfit(args, cfg, n_nodes, loss_feature_fns, true_audio_logger, pred_audio_
     target_features = [fn(target) for fn in loss_feature_fns]
 
     def loss_fn(model):
-        pred_audio = simulate(model(), fixed_mask=None)
+        pred_audio = simulate_fn(model(), fixed_mask=None)
         loss = sum(
             jnp.mean(jnp.abs(t - fn(pred_audio)))
             for t, fn in zip(target_features, loss_feature_fns))

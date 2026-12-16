@@ -3,9 +3,10 @@ A hybrid of `goo.py` and `claude_jax_physical.py`, in jax.
 
 A mass-spring network is simulated at a *reduced* rate (sample_rate / block),
 as in `goo.py`, and each node is confined to a sphere around its rest
-position, as in `claude_jax_physical.py`: when a node leaves its sphere it is
-clamped back onto the surface and the outward part of its velocity is
-reflected (with restitution < 1). That's the source of nonlinearity.
+position, as in `claude_jax_physical.py`: by default by a smooth squash
+(`wall='soft'`), or, with `wall='hard'`, by clamping a node that leaves its
+sphere back onto the surface and reflecting the outward part of its velocity
+(with restitution < 1). That's the source of nonlinearity.
 
 Output is the sum of two parts:
 
@@ -31,8 +32,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from claude_jax_physical import (
-    Geometry, build_mel_filterbank, damping_from_unit_interval, log_uniform_interval,
-    make_mel_fn, plate_geometry, random_geometry, string_geometry,
+    WALLS, Geometry, build_mel_filterbank, clip_cotangent, damping_from_unit_interval, log_uniform_interval,
+    make_mel_fn, plate_geometry, random_geometry, soft_wall, string_geometry,
 )
 
 
@@ -45,7 +46,10 @@ class GooConfig(NamedTuple):
     n_samples: int        # full rate
     block: int            # simulation runs at sample_rate / block
     sample_rate: int = 22050
-    restitution: float = 0.5
+    restitution: float = 0.5        # 'hard' wall only
+    wall: str = 'soft'              # see `simulate`
+    knee: float = 8.0               # 'soft' wall only
+    wall_grad_clip: float = 0.01    # 'hard' wall only
     # the ranges below are used both to sample synthetic instruments and to
     # bound the encoder's predictions. Same reasoning as
     # claude_jax_physical.PhysicsConfig; units are per *low-rate* step, so
@@ -88,14 +92,29 @@ class Physics(NamedTuple):
 
 class SimOutput(NamedTuple):
     displacement: jnp.ndarray  # (T_lo, N, D)
-    velocity: jnp.ndarray      # (T_lo, N, D), after any bounce
-    impulse: jnp.ndarray       # (T_lo, N, D) velocity change from wall bounces (zero elsewhere)
-    crossing: jnp.ndarray      # (T_lo, N) fraction of the step at which the wall was crossed
+    velocity: jnp.ndarray      # (T_lo, N, D), after any wall contact
+    impulse: jnp.ndarray       # (T_lo, N, D) velocity removed by the wall (hard: zero except at bounces)
+    crossing: jnp.ndarray      # (T_lo, N) fraction of the step at which `impulse` happened
+    hit: jnp.ndarray           # (T_lo, N) bool, would have left the sphere, moving outward, but for the wall
 
 
-def simulate(physics: Physics, fixed_mask: Optional[jnp.ndarray] = None, restitution: float = 0.5) -> SimOutput:
-    """`claude_jax_physical.simulate`, but with D-dim forces, and returning
-    per-node state and collision events instead of a mixed-down signal."""
+def simulate(
+        physics: Physics,
+        fixed_mask: Optional[jnp.ndarray] = None,
+        restitution: float = 0.5,
+        wall: str = 'soft',
+        knee: float = 8.0,
+        grad_clip: float = 0.01) -> SimOutput:
+    """`claude_jax_physical.simulate` (see it for the wall options), but with
+    D-dim forces, and returning per-node state and collision events instead
+    of a mixed-down signal.
+
+    A soft wall's contact is spread over several steps rather than being an
+    instantaneous event, so its `impulse` is whatever velocity the squash
+    removed at each step (tiny well inside the sphere), at the end of it."""
+    if wall not in WALLS:
+        raise ValueError(f'unknown wall {wall}')
+
     n_nodes, dim = physics.positions.shape
     rest = physics.positions
     resting = rest[:, None, :] - rest[None, :, :]
@@ -111,6 +130,8 @@ def simulate(physics: Physics, fixed_mask: Optional[jnp.ndarray] = None, restitu
         return jnp.sqrt(jnp.sum(a ** 2, axis=-1, keepdims=True) + 1e-12)
 
     def step(carry, force_t):
+        if wall == 'hard' and grad_clip > 0:
+            carry = clip_cotangent(carry, grad_clip)
         x, v = carry
         current = x[:, None, :] - x[None, :, :]
         spring_force = -jnp.einsum('ij,ijd->id', physics.stiffness, current - resting)
@@ -124,6 +145,14 @@ def simulate(physics: Physics, fixed_mask: Optional[jnp.ndarray] = None, restitu
         disp = x - rest
         dist = norm(disp)
         normal = disp / dist
+        v_radial = jnp.sum(v * normal, axis=-1, keepdims=True)
+        hit = (dist > radius) & (v_radial > 0)
+
+        if wall == 'soft':
+            disp, v_after = soft_wall(disp, v, dist, normal, radius, knee)
+            crossing = jnp.ones((n_nodes,))
+            return (rest + disp, v_after), (disp, v_after, v - v_after, crossing, hit[:, 0])
+
         over = dist > radius
 
         # where within this step the wall was crossed, assuming the distance
@@ -133,13 +162,11 @@ def simulate(physics: Physics, fixed_mask: Optional[jnp.ndarray] = None, restitu
         crossing = jnp.clip((radius - prev_dist) / jnp.maximum(dist - prev_dist, 1e-6), 0.0, 1.0)
 
         x = jnp.where(over, rest + normal * radius, x)
-        v_radial = jnp.sum(v * normal, axis=-1, keepdims=True)
-        hit = over & (v_radial > 0)
         dv = (1 + restitution) * v_radial * normal
         v = jnp.where(hit, v - dv, v)
         impulse = jnp.where(hit, dv, 0.0)
 
-        return (x, v), (x - rest, v, impulse, crossing[:, 0])
+        return (x, v), (x - rest, v, impulse, crossing[:, 0], hit[:, 0])
 
     init = (rest, jnp.zeros_like(rest))
     _, out = jax.lax.scan(step, init, physics.forces)
@@ -272,7 +299,7 @@ class CollisionModesParams(NamedTuple):
 
 class CollisionModes(HFGenerator):
     """
-    Wall collisions are hard discontinuities, so they're broadband, and at the
+    Wall collisions are abrupt (with a hard wall, discontinuities), so they're broadband, and at the
     reduced simulation rate everything above its nyquist is lost (or
     aliased). Each collision's impulse vector is placed on the full-rate
     timeline at its sub-step crossing time and rings a per-node bank of K
@@ -432,7 +459,7 @@ class Render(NamedTuple):
     audio: jnp.ndarray         # (T_hi,)
     lf: jnp.ndarray
     hf: jnp.ndarray
-    n_collisions: jnp.ndarray  # (node, step) pairs with a bounce
+    n_collisions: jnp.ndarray  # (node, step) pairs with a `SimOutput.hit`
 
 
 def render(
@@ -442,11 +469,14 @@ def render(
         key,
         block: int,
         fixed_mask: Optional[jnp.ndarray] = None,
-        restitution: float = 0.5) -> Render:
-    sim = simulate(physics, fixed_mask, restitution)
+        restitution: float = 0.5,
+        wall: str = 'soft',
+        knee: float = 8.0,
+        grad_clip: float = 0.01) -> Render:
+    sim = simulate(physics, fixed_mask, restitution, wall, knee, grad_clip)
     lf = fft_upsample(jnp.einsum('tnd,nd->t', sim.displacement, physics.mics), block)
     h = hf(hf_params, sim, key)
-    n_collisions = jnp.sum(jnp.any(sim.impulse != 0, axis=-1))
+    n_collisions = jnp.sum(sim.hit)
     return Render(lf + h, lf, h, n_collisions)
 
 
@@ -524,6 +554,18 @@ def stabilize(physics: Physics, limit: float = 3.5) -> Physics:
     return physics._replace(stiffness=physics.stiffness * scale)
 
 
+def add_wall_arguments(parser: argparse.ArgumentParser):
+    parser.add_argument('--wall', choices=WALLS, default='soft',
+                        help="what confines each node to its sphere.  'soft': a smooth squash that absorbs energy.  "
+                             "'hard': a clamp and bounce, which rattles, but needs --wall-grad-clip to train")
+    parser.add_argument('--wall-knee', type=float, default=8.0,
+                        help="--wall soft only: how abruptly the squash sets in; lower also affects quieter motion")
+    parser.add_argument('--wall-grad-clip', type=float, default=0.01,
+                        help="--wall hard only: clip the state's gradient to this norm at every step of the "
+                             'backward pass; <= 0 disables it')
+    parser.add_argument('--restitution', type=float, default=0.5, help='--wall hard only')
+
+
 def max_norm(x: np.ndarray) -> np.ndarray:
     return x / (np.abs(x).max() + 1e-8)
 
@@ -540,7 +582,7 @@ def main():
     parser.add_argument('--block', type=int, default=8, help='simulation runs at sample_rate / block')
     parser.add_argument('--n-samples', type=int, default=2 ** 16)
     parser.add_argument('--sample-rate', type=int, default=22050)
-    parser.add_argument('--restitution', type=float, default=0.5)
+    add_wall_arguments(parser)
     parser.add_argument('--n-examples', type=int, default=4)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--out-dir', type=str, default='goo_physical_out')
@@ -550,7 +592,8 @@ def main():
     geometries = make_geometries(args.n_nodes, args.dim)
     cfg = GooConfig(
         n_nodes=geometries.n_nodes, dim=args.dim, n_samples=args.n_samples, block=args.block,
-        sample_rate=args.sample_rate, restitution=args.restitution)
+        sample_rate=args.sample_rate, restitution=args.restitution,
+        wall=args.wall, knee=args.wall_knee, wall_grad_clip=args.wall_grad_clip)
     key = jax.random.key(args.seed)
     key, hf_key = jax.random.split(key)
     hf = make_hf_generator(args.hf, cfg, hf_key)
@@ -568,7 +611,8 @@ def main():
 
     @eqx.filter_jit
     def run(hf, physics, hf_params, fixed, key):
-        return render(physics, hf, hf_params, key, cfg.block, fixed, cfg.restitution)
+        return render(
+            physics, hf, hf_params, key, cfg.block, fixed, cfg.restitution, cfg.wall, cfg.knee, cfg.wall_grad_clip)
 
     os.makedirs(args.out_dir, exist_ok=True)
     for i in range(args.n_examples):
@@ -590,7 +634,7 @@ def main():
 
         def loss(trainable):
             hf_, physics_, hf_params_ = trainable
-            out = render(physics_, hf_, hf_params_, noise_key, cfg.block, fixed, cfg.restitution)
+            out = run(hf_, physics_, hf_params_, fixed, noise_key)
             return jnp.mean(jnp.abs(mel_fn(out.audio) - mel_fn(target)))
 
         value, grads = eqx.filter_jit(eqx.filter_value_and_grad(loss))((hf, physics, hf_params))
