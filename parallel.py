@@ -175,9 +175,9 @@ DO_NORM = False
 
 
 # sparse
-SPARSIFY = False
+SPARSIFY = True
 SOFT_SPARSE = False
-SPARSITY_LOSS_COEFF = 10
+SPARSITY_LOSS_COEFF = 1000
 N_TO_KEEP = 128
 
 # soft sparsity (SPARSIFY = False only).  SPARSITY_PENALTY picks the penalty
@@ -2518,16 +2518,16 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def dense_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """a: the target, b: the reconstruction, each (batch, 1, n_samples)"""
 
-    # base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.01
+    # base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.001
     base_loss = 0
 
-    # a = flattened_multiband_spectrogram(
-    #     a, {'xs': (64, 16)}, smallest_band_size=512)
-    # b = flattened_multiband_spectrogram(
-    #     b, {'xs': (64, 16)}, smallest_band_size=512)
+    a = flattened_multiband_spectrogram(
+        a, {'xs': (64, 16)}, smallest_band_size=512)
+    b = flattened_multiband_spectrogram(
+        b, {'xs': (64, 16)}, smallest_band_size=512)
 
-    a = stft(a, 2048, 256, pad=False)
-    b = stft(b, 2048, 256, pad=False)
+    # a = stft(a, 2048, 256, pad=False)
+    # b = stft(b, 2048, 256, pad=False)
 
     base_loss = base_loss + torch.abs(a - b).sum()
     return base_loss
