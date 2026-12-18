@@ -26,17 +26,21 @@ from jax_scale_attention import (
 
 
 # ---------------------------------------------------------------------------
-# physics: an arbitrary-dimension network of masses connected by springs,
-# each spring's rest length fixed by the nodes' initial positions, plus a
-# small per-node spring anchoring it back to its initial position (keeps the
-# system bounded) and a sparse external control force.
+# physics: a network of masses connected by linear springs, plus a small
+# per-node spring anchoring it back to its rest position (keeps the system
+# bounded) and a sparse external control force.
+#
+# Everything is expressed as each node's scalar displacement from rest. The
+# springs respond to the *difference* between displacements, so where the
+# nodes are, and how long the springs are, has no effect on the sound, and
+# neither do any axes besides the one that forces are applied along. See
+# `claude_jax_physical_spring_length.py` for a version where geometry matters.
 
 class PhysicalParams(NamedTuple):
-    positions: jnp.ndarray   # (N, D) rest positions
     stiffness: jnp.ndarray   # (N, N) symmetric, zero diagonal
     mass: jnp.ndarray        # (N,)
     anchor_k: jnp.ndarray    # (N,)
-    damping: jnp.ndarray     # scalar in (0, 1)
+    damping: jnp.ndarray     # (N,) in (0, 1), what velocity is scaled by each step
     radius: jnp.ndarray      # (N,) each node is confined to a sphere of this
                               # radius around its rest position (see
                               # `soft_wall` and `hard_wall`). Large enough,
@@ -121,7 +125,7 @@ def simulate(
     wall: 'soft' (see `soft_wall`, uses `knee`) or 'hard' (see `hard_wall`,
         uses `restitution` and `grad_clip`)
     grad_clip: 'hard' only: the norm that the gradient with respect to the
-        (position, velocity) state is clipped to at every step of the
+        (displacement, velocity) state is clipped to at every step of the
         backward pass. The audio is unaffected, but the gradient is biased.
         Clipping the final gradient instead doesn't work, since it has
         already overflowed by then. <= 0 disables it
@@ -129,9 +133,12 @@ def simulate(
     if wall not in WALLS:
         raise ValueError(f'unknown wall {wall}')
 
-    n_nodes, dim = params.positions.shape
-    resting = params.positions[:, None, :] - params.positions[None, :, :]
+    n_nodes = params.mass.shape[0]
+    # force = -system @ displacement: the graph Laplacian of the springs (the
+    # net pull on i is sum_j k_ij (x_i - x_j)), plus the anchors
+    system = jnp.diag(params.stiffness.sum(axis=-1) + params.anchor_k) - params.stiffness
     mass = params.mass[:, None]
+    damping = params.damping[:, None]
     radius = params.radius[:, None]
     if fixed_mask is None:
         fixed_mask = jnp.zeros((n_nodes,), dtype=bool)
@@ -140,18 +147,12 @@ def simulate(
     def step(carry, force_t):
         if wall == 'hard' and grad_clip > 0:
             carry = clip_cotangent(carry, grad_clip)
-        x, v = carry
-        current = x[:, None, :] - x[None, :, :]
-        d = current - resting
-        spring_force = -jnp.einsum('ij,ijd->id', params.stiffness, d)
-        anchor_force = -params.anchor_k[:, None] * (x - params.positions)
-        external = jnp.zeros((n_nodes, dim)).at[:, 0].add(force_t)
-        acc = (spring_force + anchor_force + external) / mass
-        v = (v + acc) * params.damping * free
-        x = x + v
+        disp, v = carry  # (N, 1) each; the walls work in any dimension
+        acc = (force_t[:, None] - system @ disp) / mass
+        v = (v + acc) * damping * free
+        disp = disp + v
 
         # confine each node to a sphere around its rest position
-        disp = x - params.positions
         # jnp.linalg.norm has a NaN *gradient* at exactly-zero input (the
         # d/dx sqrt(sum(x^2)) = x/norm(x) formula is 0/0 there), and fixed
         # nodes (e.g. string endpoints) sit at disp == 0 for the entire
@@ -165,23 +166,23 @@ def simulate(
             disp, v = soft_wall(disp, v, dist, normal, radius, knee)
         else:
             disp, v = hard_wall(disp, v, dist, normal, radius, restitution)
-        x = params.positions + disp
 
         # mix all nodes' velocity rather than reading a single fixed
         # "pickup" node: some geometries (e.g. string endpoints) pin
         # particular nodes, whose velocity is always exactly zero, which
         # would otherwise make the recording silent by construction.
-        return (x, v), jnp.mean(v[:, 0])
+        return (disp, v), jnp.mean(v[:, 0])
 
-    init = (params.positions, jnp.zeros_like(params.positions))
+    init = (jnp.zeros((n_nodes, 1)), jnp.zeros((n_nodes, 1)))
     _, audio = jax.lax.scan(step, init, params.forces)
     return audio
 
 
 # ---------------------------------------------------------------------------
 # geometry "flavors": string (1d chain), plate (2d grid), random graph.
-# positions/adjacency live in `dim`-dimensional space so the code is
-# dimension-agnostic even though we default to 3.
+# Only `adjacency` and `fixed` matter to this file's physics; `positions` (in
+# `dim`-dimensional space) are for `claude_jax_physical_spring_length.py` and
+# `goo_physical.py`, which share these.
 
 class Geometry(NamedTuple):
     positions: jnp.ndarray  # (N, D)
@@ -243,7 +244,6 @@ def random_geometry(key: jnp.ndarray, n_nodes: int, dim: int, sparsity: float) -
 
 class PhysicsConfig(NamedTuple):
     n_nodes: int
-    dim: int
     n_samples: int
     sparsity: float
     # NOTE: this simulator is a symplectic-Euler integration with a unit
@@ -252,6 +252,7 @@ class PhysicsConfig(NamedTuple):
     # natural frequency omega = sqrt(k/m) radians/sample must stay under 2).
     # These ranges are kept conservative, accounting for nodes with several
     # neighbors, so random configurations don't blow up.
+    # Pitch depends on the log of stiffness, so it's log-uniform.
     stiffness_range: Tuple[float, float] = (0.001, 0.15)
     mass_range: Tuple[float, float] = (1.0, 5.0)
     anchor_range: Tuple[float, float] = (0.0, 0.05)
@@ -260,6 +261,10 @@ class PhysicsConfig(NamedTuple):
     # `damping_from_unit_interval`), giving even coverage from percussive
     # (a few ms) to sustained/ringing-through-the-clip (a few seconds).
     damping_range: Tuple[float, float] = (0.95, 0.9999)
+    # how much damping varies between one example's nodes: a standard
+    # deviation, as a fraction of damping_range's (log) width. 0.1 is about a
+    # factor of 2 in decay time.
+    damping_spread: float = 0.1
     # a handful of discrete impulses per example, rather than a dense random
     # mask, so the system actually gets to ring and decay between hits
     # instead of being continuously re-driven.
@@ -285,6 +290,22 @@ def damping_from_unit_interval(u: jnp.ndarray, damping_range: Tuple[float, float
     return 1.0 - log_uniform_interval(u, (1.0 - hi, 1.0 - lo))
 
 
+def sample_node_damping(key: jnp.ndarray, cfg) -> jnp.ndarray:
+    """(n_nodes,) One decay time per example, log-uniform over the whole
+    range, with some variation between its nodes. Motion is shared between
+    coupled nodes, so if each were drawn independently from the whole range,
+    every example would average out to about the same decay."""
+    k_center, k_spread = jax.random.split(key)
+    u = jax.random.uniform(k_center, ()) + jax.random.normal(k_spread, (cfg.n_nodes,)) * cfg.damping_spread
+    return damping_from_unit_interval(jnp.clip(u, 0.0, 1.0), cfg.damping_range)
+
+
+def sample_stiffness(key: jnp.ndarray, adjacency: jnp.ndarray, cfg) -> jnp.ndarray:
+    """(n_nodes, n_nodes) symmetric, log-uniform for each connected pair"""
+    upper = jnp.triu(jax.random.uniform(key, adjacency.shape), k=1)
+    return jnp.where(adjacency, log_uniform_interval(upper + upper.T, cfg.stiffness_range), 0.0)
+
+
 def sample_true_example(
         key: jnp.ndarray,
         cfg: PhysicsConfig,
@@ -298,22 +319,17 @@ def sample_true_example(
     # the physics rollout below), then blended by a per-example random pick,
     # so each item in a batch can land on a different flavor.
     templates = {'string': string_geom, 'plate': plate_geom,
-                 'random': random_geometry(k_geo, cfg.n_nodes, cfg.dim, cfg.sparsity)}
+                 'random': random_geometry(k_geo, cfg.n_nodes, 1, cfg.sparsity)}
     candidates = [templates[name] for name in flavor_names]
 
     flavor_id = jax.random.randint(k_flavor, (), 0, len(candidates))
-    positions, adjacency, fixed = candidates[0]
+    _, adjacency, fixed = candidates[0]
     for i in range(1, len(candidates)):
         match = flavor_id == i
-        positions = jnp.where(match, candidates[i].positions, positions)
         adjacency = jnp.where(match, candidates[i].adjacency, adjacency)
         fixed = jnp.where(match, candidates[i].fixed, fixed)
-    geometry = Geometry(positions, adjacency, fixed)
 
-    lo, hi = cfg.stiffness_range
-    raw_stiffness = jax.random.uniform(k_stiff, (cfg.n_nodes, cfg.n_nodes), minval=lo, maxval=hi)
-    stiffness = jnp.where(geometry.adjacency, raw_stiffness, 0.0)
-    stiffness = (stiffness + stiffness.T) * 0.5
+    stiffness = sample_stiffness(k_stiff, adjacency, cfg)
 
     lo, hi = cfg.mass_range
     mass = jax.random.uniform(k_mass, (cfg.n_nodes,), minval=lo, maxval=hi)
@@ -321,7 +337,7 @@ def sample_true_example(
     lo, hi = cfg.anchor_range
     anchor_k = jax.random.uniform(k_anchor, (cfg.n_nodes,), minval=lo, maxval=hi)
 
-    damping = damping_from_unit_interval(jax.random.uniform(k_damp, ()), cfg.damping_range)
+    damping = sample_node_damping(k_damp, cfg)
 
     radius = log_uniform_interval(jax.random.uniform(k_radius, (cfg.n_nodes,)), cfg.radius_range)
 
@@ -337,7 +353,6 @@ def sample_true_example(
     forces = jnp.zeros((flat_size,)).at[flat_idx].add(magnitudes).reshape(cfg.n_samples, cfg.n_nodes)
 
     params = PhysicalParams(
-        positions=geometry.positions,
         stiffness=stiffness,
         mass=mass,
         anchor_k=anchor_k,
@@ -345,7 +360,7 @@ def sample_true_example(
         radius=radius,
         forces=forces,
     )
-    return params, geometry.fixed
+    return params, fixed
 
 
 def make_true_batch(
@@ -533,7 +548,6 @@ class PhysicsGuesser(eqx.Module):
     force_head: eqx.nn.Conv1d
     attention_exponent: float = eqx.field(static=True)
     n_nodes: int = eqx.field(static=True)
-    dim: int = eqx.field(static=True)
     n_samples: int = eqx.field(static=True)
     hop_length: int = eqx.field(static=True)
     stiffness_range: Tuple[float, float] = eqx.field(static=True)
@@ -542,7 +556,7 @@ class PhysicsGuesser(eqx.Module):
     damping_range: Tuple[float, float] = eqx.field(static=True)
     radius_range: Tuple[float, float] = eqx.field(static=True)
 
-    def __init__(self, n_mels, n_nodes, dim, n_samples, hop_length, hidden, n_layers, cfg, key,
+    def __init__(self, n_mels, n_nodes, n_samples, hop_length, hidden, n_layers, cfg, key,
                  attention: Optional[AttentionConfig] = None):
         """
         attention: if given, an `AttentionEncoder` (see
@@ -566,11 +580,11 @@ class PhysicsGuesser(eqx.Module):
             self.attention_exponent = attention.exponent
             head_in = hidden + 1
 
-        global_out = n_global_params(n_nodes, dim)
+        global_out = n_global_params(n_nodes)
         self.global_head = eqx.nn.MLP(head_in, global_out, width_size=hidden, depth=2, key=keys[-2])
         self.force_head = eqx.nn.Conv1d(head_in, n_nodes, 1, key=keys[-1])
 
-        self.n_nodes, self.dim = n_nodes, dim
+        self.n_nodes = n_nodes
         self.n_samples, self.hop_length = n_samples, hop_length
         self.stiffness_range = cfg.stiffness_range
         self.mass_range = cfg.mass_range
@@ -594,18 +608,18 @@ class PhysicsGuesser(eqx.Module):
             x = jnp.concatenate([x, log_level[None]], axis=0)
         forces_ctrl = jnp.tanh(self.force_head(x))  # (n, n_frames)
         return decode_params(
-            g, forces_ctrl, self.n_nodes, self.dim, self.hop_length, self.n_samples,
+            g, forces_ctrl, self.n_nodes, self.hop_length, self.n_samples,
             self.stiffness_range, self.mass_range, self.anchor_range, self.damping_range, self.radius_range)
 
 
-def n_global_params(n_nodes: int, dim: int) -> int:
-    """positions, pairwise stiffness, mass, anchor_k, radius, damping"""
+def n_global_params(n_nodes: int) -> int:
+    """pairwise stiffness, mass, anchor_k, radius, damping"""
     n_pairs = n_nodes * (n_nodes - 1) // 2
-    return n_nodes * dim + n_pairs + n_nodes + n_nodes + n_nodes + 1
+    return n_pairs + n_nodes * 4
 
 
 def decode_params(
-        g: jnp.ndarray, forces_ctrl: jnp.ndarray, n: int, d: int, hop_length: int, n_samples: int,
+        g: jnp.ndarray, forces_ctrl: jnp.ndarray, n: int, hop_length: int, n_samples: int,
         stiffness_range, mass_range, anchor_range, damping_range, radius_range) -> PhysicalParams:
     """Maps an unconstrained vector `g` (see `n_global_params`) into the
     stable parameter ranges, and a frame-rate control signal `forces_ctrl`
@@ -614,10 +628,7 @@ def decode_params(
     n_pairs = n * (n - 1) // 2
 
     i = 0
-    positions = g[i:i + n * d].reshape(n, d); i += n * d
-
-    lo, hi = stiffness_range
-    stiff_flat = lo + jax.nn.sigmoid(g[i:i + n_pairs]) * (hi - lo); i += n_pairs
+    stiff_flat = log_uniform_interval(jax.nn.sigmoid(g[i:i + n_pairs]), stiffness_range); i += n_pairs
 
     lo, hi = mass_range
     mass = lo + jax.nn.sigmoid(g[i:i + n]) * (hi - lo); i += n
@@ -625,7 +636,7 @@ def decode_params(
     lo, hi = anchor_range
     anchor_k = lo + jax.nn.sigmoid(g[i:i + n]) * (hi - lo); i += n
 
-    damping = damping_from_unit_interval(jax.nn.sigmoid(g[i]), damping_range); i += 1
+    damping = damping_from_unit_interval(jax.nn.sigmoid(g[i:i + n]), damping_range); i += n
 
     radius = log_uniform_interval(jax.nn.sigmoid(g[i:i + n]), radius_range); i += n
 
@@ -639,7 +650,6 @@ def decode_params(
     forces = forces[:, :n_samples] if pad <= 0 else jnp.pad(forces, ((0, 0), (0, pad)))
 
     return PhysicalParams(
-        positions=positions,
         stiffness=stiffness,
         mass=mass,
         anchor_k=anchor_k,
@@ -657,7 +667,6 @@ class DirectParams(eqx.Module):
     g: jnp.ndarray            # (n_global_params,) unconstrained, see `decode_params`
     forces_ctrl: jnp.ndarray  # (n_nodes, n_frames) one control value per hop
     n_nodes: int = eqx.field(static=True)
-    dim: int = eqx.field(static=True)
     n_samples: int = eqx.field(static=True)
     hop_length: int = eqx.field(static=True)
     stiffness_range: Tuple[float, float] = eqx.field(static=True)
@@ -666,20 +675,17 @@ class DirectParams(eqx.Module):
     damping_range: Tuple[float, float] = eqx.field(static=True)
     radius_range: Tuple[float, float] = eqx.field(static=True)
 
-    def __init__(self, n_nodes, dim, n_samples, hop_length, cfg, key, force_init_std: float = 0.01):
-        k_g, k_pos, k_force = jax.random.split(key, 3)
+    def __init__(self, n_nodes, n_samples, hop_length, cfg, key, force_init_std: float = 0.01):
+        k_g, k_force = jax.random.split(key)
         # small noise around each range's midpoint, just to break symmetry
-        # between nodes; positions spread over the same [-1, 1] cube the
-        # random geometry flavor uses
-        g = jax.random.normal(k_g, (n_global_params(n_nodes, dim),)) * 0.1
-        g = g.at[:n_nodes * dim].set(jax.random.uniform(k_pos, (n_nodes * dim,), minval=-1.0, maxval=1.0))
-        self.g = g
+        # between nodes
+        self.g = jax.random.normal(k_g, (n_global_params(n_nodes),)) * 0.1
         # unbounded (no tanh, unlike the guesser): there's no output gain, so
         # the forces alone have to reach the recording's level
         n_frames = -(-n_samples // hop_length)
         self.forces_ctrl = jax.random.normal(k_force, (n_nodes, n_frames)) * force_init_std
 
-        self.n_nodes, self.dim = n_nodes, dim
+        self.n_nodes = n_nodes
         self.n_samples, self.hop_length = n_samples, hop_length
         self.stiffness_range = cfg.stiffness_range
         self.mass_range = cfg.mass_range
@@ -689,7 +695,7 @@ class DirectParams(eqx.Module):
 
     def __call__(self) -> PhysicalParams:
         return decode_params(
-            self.g, self.forces_ctrl, self.n_nodes, self.dim, self.hop_length, self.n_samples,
+            self.g, self.forces_ctrl, self.n_nodes, self.hop_length, self.n_samples,
             self.stiffness_range, self.mass_range, self.anchor_range, self.damping_range, self.radius_range)
 
 
@@ -742,7 +748,6 @@ def main():
     parser.add_argument('--force-init-std', type=float, default=0.01, help='overfit only')
     parser.add_argument('--batch-size', type=int, default=8)
     parser.add_argument('--n-nodes', type=int, default=12)
-    parser.add_argument('--dim', type=int, default=3)
     parser.add_argument('--flavors', nargs='+', choices=['string', 'plate', 'random'],
                          default=['string', 'plate', 'random'],
                          help='geometry flavors to mix; each example in a batch independently '
@@ -790,18 +795,18 @@ def main():
         [true_audio_logger, pred_audio_logger],
         port=args.conjure_port,
         n_workers=1,
-        web_components_version='0.0.101')
+        web_components_version='0.0.102')
 
     # plate geometry rounds n_nodes up to fit a rectangular grid; that
     # adjusted count becomes the canonical node count so every flavor
     # (string/plate/random) shares the same shapes and can be mixed freely
     # within a batch.
-    plate_geom, n_nodes = plate_geometry(args.n_nodes, args.dim)
-    string_geom, _ = string_geometry(n_nodes, args.dim)
+    plate_geom, n_nodes = plate_geometry(args.n_nodes, 1)
+    string_geom, _ = string_geometry(n_nodes, 1)
     flavor_names = tuple(args.flavors)
 
     cfg = PhysicsConfig(
-        n_nodes=n_nodes, dim=args.dim, n_samples=args.n_samples, sparsity=args.sparsity,
+        n_nodes=n_nodes, n_samples=args.n_samples, sparsity=args.sparsity,
         min_impulses=args.min_impulses, max_impulses=args.max_impulses,
     )
 
@@ -826,7 +831,7 @@ def main():
         return
 
     model = PhysicsGuesser(
-        n_mels=args.n_mels, n_nodes=n_nodes, dim=args.dim,
+        n_mels=args.n_mels, n_nodes=n_nodes,
         n_samples=args.n_samples, hop_length=args.hop_length,
         hidden=args.hidden_channels, n_layers=args.n_conv_layers,
         cfg=cfg, key=model_key, attention=attention_config_from_args(args),
@@ -846,7 +851,7 @@ def main():
         return model, opt_state, loss, true_audio, pred_audio
 
     print(f'jax backend: {jax.default_backend()}, devices: {jax.devices()}')
-    print(f'flavors={flavor_names} n_nodes={n_nodes} dim={args.dim}')
+    print(f'flavors={flavor_names} n_nodes={n_nodes}')
 
     for step in itertools.count(1):
         key, step_key = jax.random.split(key)
@@ -864,7 +869,7 @@ def overfit(args, cfg, n_nodes, loss_feature_fns, true_audio_logger, pred_audio_
     target = jnp.asarray(load_musicnet_segment(args.n_samples, args.sample_rate))
     true_audio_logger(np.asarray(target))
 
-    model = DirectParams(n_nodes, args.dim, args.n_samples, args.hop_length, cfg, key, args.force_init_std)
+    model = DirectParams(n_nodes, args.n_samples, args.hop_length, cfg, key, args.force_init_std)
     optimizer = optax.adam(args.lr)
     opt_state = optimizer.init(eqx.filter(model, eqx.is_array))
 
@@ -885,7 +890,7 @@ def overfit(args, cfg, n_nodes, loss_feature_fns, true_audio_logger, pred_audio_
         return model, opt_state, loss, pred_audio
 
     print(f'jax backend: {jax.default_backend()}, devices: {jax.devices()}')
-    print(f'overfitting one MusicNet segment: n_nodes={n_nodes} dim={args.dim} n_samples={args.n_samples}')
+    print(f'overfitting one MusicNet segment: n_nodes={n_nodes} n_samples={args.n_samples}')
 
     for step in itertools.count(1):
         model, opt_state, loss, pred_audio = train_step(model, opt_state)
@@ -893,7 +898,8 @@ def overfit(args, cfg, n_nodes, loss_feature_fns, true_audio_logger, pred_audio_
         if step % args.log_every == 0 or step == 1:
             params = model()
             print(f'step {step:5d} loss {float(loss):.5f} '
-                  f'pred peak {float(jnp.abs(pred_audio).max()):.4f} damping {float(params.damping):.5f}')
+                  f'pred peak {float(jnp.abs(pred_audio).max()):.4f} '
+                  f'damping {float(params.damping.min()):.5f}-{float(params.damping.max()):.5f}')
 
         if step % args.sample_every == 0:
             pred_audio_logger(max_norm(np.asarray(pred_audio)))

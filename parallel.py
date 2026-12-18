@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Iterable, Tuple, Callable, List, Union
 from urllib.parse import urlunparse, quote
 
-from conjure import LmdbCollection, SupportedContentType, NumpySerializer, NumpyDeserializer, IdentitySerializer, IdentityDeserializer, loggers, serve_conjure
+from conjure import SqliteCollection, SupportedContentType, NumpySerializer, NumpyDeserializer, IdentitySerializer, IdentityDeserializer, loggers, serve_conjure
 import numpy as np
 from torch import nn
 
@@ -42,6 +42,7 @@ from matplotlib import pyplot as plt
 
 from util.weight_init import make_initializer
 from modules.mp_pointcloud_loss import MPPointCloudLoss, MultibandMatchingPursuit
+from modules.texture_loss import TextureLoss
 from sample_rate_dho import impulse_excitation, linear_recurrence, noise_excitation, sawtooth_excitation
 
 Solution = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
@@ -175,7 +176,7 @@ DO_NORM = False
 
 
 # sparse
-SPARSIFY = True
+SPARSIFY = False
 SOFT_SPARSE = False
 SPARSITY_LOSS_COEFF = 1000
 N_TO_KEEP = 128
@@ -209,11 +210,16 @@ STE_RELU_SLOPE = 0.05
 # rather than shape/structure.
 MAX_NORM_BEFORE_LOSS = False
 
-# weight on the auxiliary "information" loss (see information_loss/
-# entropy_deficit), which pushes the target/recon spectrogram residual
-# toward unstructured, uniform noise, regardless of its scale -- ported
-# from jax_ae.py's --information-coeff. 0 disables it entirely.
+# weight on the auxiliary "information" loss (see information_loss), which
+# asks the target/recon spectrogram residual to have less energy, and more so
+# the more structured (less like uniform noise) it is.  It's relative to the
+# target's energy, so ~1 at silence, while dense_loss is a sum (~1e4): this
+# needs to be large to matter.  0 disables it entirely.
 INFORMATION_COEFF = 0
+# what the residual's energy costs when it's perfectly noise-like, relative
+# to the 1 more it costs when it's perfectly structured (all in one cell).
+# 0: noise-like residuals are free; large: just a relative L1 loss
+INFORMATION_NOISE_COST = 0.1
 
 FILTER_SIZE = 256
 
@@ -1100,16 +1106,15 @@ class InstrumentHyperNetwork(nn.Module):
     def init_operating_point(self):
         """
         Start each head at the same kind of instrument `Layer`'s directly-
-        optimized parameters and random_synthetic_instrument start from,
-        via its bias (at init, each head's output is ~its bias; see
-        INIT_OPERATING_POINT):
+        optimized parameters start from, via its bias (at init, each head's
+        output is ~its bias; see INIT_OPERATING_POINT):
           - mass: |m_raw| ~ U(0, 1), as Layer, so 1 / (2 * mass) no longer
             dwarfs sqrt(tension) and the drive isn't divided by ~1e-5
-          - gains, output_gain: U(0.5, 1.5), as Layer and synthetic
-          - force_router, tension_router: identity, as Layer and synthetic
-          - filters_mix: (dry 1, filtered 0) -- the one departure: Layer and
-            synthetic use U(-0.01, 0.01), which would scale every layer's
-            output by ~1e-2 again
+          - gains, output_gain: U(0.5, 1.5), as Layer
+          - force_router, tension_router: identity, as Layer
+          - filters_mix: (dry 1, filtered 0) -- the one departure: Layer
+            uses U(-0.01, 0.01), which would scale every layer's output by
+            ~1e-2 again
         to_tension is set by InstrumentAutoencoder, as before.
         """
         n = self.n_nodes
@@ -1377,8 +1382,8 @@ class InstrumentAutoencoder(nn.Module):
                 if INTEGRATOR == 'sample_rate' and not SUM_LAYER_OUTPUTS:
                     for hyper in self.hyper_networks[:-1]:
                         hyper.gain.ln1.bias.uniform_(0.5 * FM_LAYER_GAIN, 1.5 * FM_LAYER_GAIN)
-                # rooms, as synthetic: U(0, 1) (through a relu); the dry
-                # path fully on, and some reverb
+                # rooms: U(0, 1) (through a relu); the dry path fully on,
+                # and some reverb
                 self.room_mix.ln1.bias.uniform_(0, 1)
                 self.wet_dry.ln1.bias.copy_(torch.tensor([1., 0.5]))
                 # an even blend of EXCITATIONS
@@ -2470,7 +2475,22 @@ spiking = SpikingModel(64, 64, 64, 64, 64).to(device)
 #                   at MP_DICT_PATH (set by --mp-dict-path)
 #   'hybrid'     -- dense_loss + POINTCLOUD_WEIGHT * the point cloud loss
 #                   (set by --pointcloud-weight)
+#   'texture'    -- TEXTURE_WEIGHT * the sound texture loss
+#                   (modules/texture_loss.py): McDermott et al.'s statistics
+#                   within and between cochlear bands.  They're averages over
+#                   the clip, so blind to absolute timing.  Used alone:
+#                   --loss texture also sets INFORMATION_COEFF to 0, since
+#                   that's a (much larger) time-aligned spectrogram loss.
+#   'texture_stft' -- dense_loss + TEXTURE_WEIGHT * the sound texture loss:
+#                   the spectrogram L1 says when things happen, the texture
+#                   statistics what they sound like where the L1 alone would
+#                   settle for something quiet or blurred.  Keeps the
+#                   information loss, as the other spectrogram losses do.
 LOSS = 'multiband'
+# the texture loss is ~50 for noise at the target's level, where dense_loss is
+# ~5e4, so this puts it on the scale SPARSITY_LOSS_COEFF was chosen for.  Set
+# by --texture-weight.
+TEXTURE_WEIGHT = 1000.
 MP_DICT_PATH = None
 POINTCLOUD_WEIGHT = 1.
 # the point cloud loss's pairwise "relationship" (texture) term, added
@@ -2501,6 +2521,17 @@ def pointcloud_loss_for(n_samples: int) -> MPPointCloudLoss:
     return _POINTCLOUD_LOSSES[n_samples]
 
 
+# built lazily, so its filters are only made when it's used
+_TEXTURE_LOSS = None
+
+
+def texture_loss() -> TextureLoss:
+    global _TEXTURE_LOSS
+    if _TEXTURE_LOSS is None:
+        _TEXTURE_LOSS = TextureLoss(samplerate=22050).to(device)
+    return _TEXTURE_LOSS
+
+
 def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """a: the target, b: the reconstruction, each (batch, 1, n_samples)"""
 
@@ -2512,6 +2543,16 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         pc, _ = pointcloud_loss_for(a.shape[-1])(a, b)
         return dense_loss(a, b) + POINTCLOUD_WEIGHT * pc
 
+    if LOSS == 'texture':
+        loss, _ = texture_loss()(a, b)
+        return TEXTURE_WEIGHT * loss
+
+    if LOSS == 'texture_stft':
+        loss, _ = texture_loss()(a, b)
+        # dense_loss sums over the batch, where the texture loss averages, so
+        # this keeps their balance the same for any batch size
+        return dense_loss(a, b) + TEXTURE_WEIGHT * a.shape[0] * loss
+
     return dense_loss(a, b)
 
 
@@ -2521,13 +2562,13 @@ def dense_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     # base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.001
     base_loss = 0
 
-    a = flattened_multiband_spectrogram(
-        a, {'xs': (64, 16)}, smallest_band_size=512)
-    b = flattened_multiband_spectrogram(
-        b, {'xs': (64, 16)}, smallest_band_size=512)
+    # a = flattened_multiband_spectrogram(
+    #     a, {'xs': (64, 16)}, smallest_band_size=512)
+    # b = flattened_multiband_spectrogram(
+    #     b, {'xs': (64, 16)}, smallest_band_size=512)
 
-    # a = stft(a, 2048, 256, pad=False)
-    # b = stft(b, 2048, 256, pad=False)
+    a = stft(a, 2048, 256, pad=False)
+    b = stft(b, 2048, 256, pad=False)
 
     base_loss = base_loss + torch.abs(a - b).sum()
     return base_loss
@@ -2535,43 +2576,94 @@ def dense_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 def entropy_deficit(spec: torch.Tensor) -> torch.Tensor:
     """
-    How far a (magnitude) spectrogram is from flat, i.e., from uniform
-    noise, regardless of its overall scale: 1 - (entropy of the
-    spectrogram, normalized to sum to one) / (the maximum possible entropy,
-    log of the number of cells). 0 when already flat/noise-like, 1 when all
-    energy sits in a single cell. Negative values are clipped to zero
-    first, so an over-subtracted residual counts as a hole, not energy.
-    Ported from jax_ae.py's entropy_deficit.
+    (batch, ...) -> (batch,): how far each (magnitude) spectrogram is from
+    flat, i.e., from uniform noise, regardless of its overall scale: 1 -
+    (entropy of the spectrogram, normalized to sum to one) / (the maximum
+    possible entropy, log of the number of cells). 0 when already flat/
+    noise-like, 1 when all energy sits in a single cell -- but also when
+    there's no energy at all, so weight it by energy (see information_loss)
+    rather than minimizing it alone. Negative values are clipped to zero.
     """
-    a = torch.clamp(spec, min=0).reshape(-1)
-    p = a / (a.sum() + 1e-12)
-    entropy = -(p * torch.log(p + 1e-12)).sum()
-    return 1. - entropy / math.log(a.numel())
+    a = torch.clamp(spec, min=0).flatten(1)
+    p = a / (a.sum(dim=-1, keepdim=True) + 1e-12)
+    entropy = -(p * torch.log(p + 1e-12)).sum(dim=-1)
+    return 1. - entropy / math.log(a.shape[-1])
 
 
 def information_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """
-    The auxiliary "information" loss from jax_ae.py, adapted to parallel.py's
-    single-shot (non-greedy) reconstruction: the entropy deficit of the
-    *spectrogram* residual (a's magnitude spectrogram minus b's, clipped to
-    >= 0) between a real/synthetic target `a` and its reconstruction `b`.
-    Pushing this toward zero asks the residual to look like unstructured,
-    uniform noise -- regardless of scale -- rather than asking it to be
-    small (that's loss_func's job).
+    The auxiliary "information" loss between a target `a` and its
+    reconstruction `b`, each (batch, 1, n_samples):
+
+        energy * (INFORMATION_NOISE_COST + entropy_deficit(residual))
+
+    averaged over the batch, where residual is |a's magnitude spectrogram -
+    b's|, and energy is its sum relative to a's.  So less residual energy is
+    always better, structured energy costs more than noise-like energy, and
+    only a perfect reconstruction gets 0.  The residual isn't clipped at 0,
+    so overshooting the target costs as much as undershooting it.
+
+    (jax_ae.py's version is the entropy deficit alone, which suits its greedy
+    steps, each rewarded for the change it makes.  Here there's just one
+    step, and that alone would ignore the residual's energy, and be at its
+    worst, 1, for a perfect reconstruction.)
     """
     a = stft(a, 2048, 256, pad=False)
     b = stft(b, 2048, 256, pad=False)
-    residual = torch.clamp(a - b, min=0)
-    return entropy_deficit(residual)
+    residual = torch.abs(a - b)
+    energy = residual.flatten(1).sum(dim=-1) / (a.flatten(1).sum(dim=-1) + 1e-8)
+    return (energy * (INFORMATION_NOISE_COST + entropy_deficit(residual))).mean()
+
+
+# The self-supervised modes' synthetic instruments are drawn from these fixed
+# ranges and nothing else: never from a model's (or any learned instrument's)
+# parameters or init, so they don't move as training does.  Each covers
+# what's physically/audibly reasonable, rather than the neighborhood of one
+# typical instrument.  Tension uses the (also fixed) TENSION_EXPONENT_RANGE:
+# ~27 Hz to ~8.5 kHz with n_samples = 2 ** 17.
+#
+# The per-node scalars (mass, tension, damping, gain) are drawn in two
+# stages: each layer of each instrument draws its own sub-range of the fixed
+# range, then its nodes are uniform within that.  Drawing every node from the
+# full range instead makes every instrument average out to about the same
+# one: never all low, all short, etc.
+#
+# log10 of mass, i.e. of how hard a strike of a given force drives a node
+SYNTHETIC_LOG10_MASS_RANGE = (-2., 0.5)
+# compute_damping's raw input.  With LOG_SPACE_DAMPING, and 512-sample frames,
+# -60 dB in anywhere from ~0.06 s to minutes
+SYNTHETIC_DAMPING_RANGE = (-5., 3.)
+# the (dry, filtered) weights
+SYNTHETIC_FILTERS_MIX_RANGE = (-1., 1.)
+# log10 of the gain into each node's tanh: clean to heavily saturated
+SYNTHETIC_LOG10_GAIN_RANGE = (-1., 1.3)
+# log10 of each layer's output gain.  For every layer but the last, this is
+# the most FM it can apply to the next, in decades of tension (for the last,
+# it's just level, which normalize_synthetic undoes)
+SYNTHETIC_LOG10_OUTPUT_GAIN_RANGE = (-1., 0.2)
+# routers are identity + U(-s, s), with log10 of s drawn from this range, once
+# per router: from nodes that are all but independent, to (with 32 nodes) as
+# much arriving from the other nodes as from a node's own channel
+SYNTHETIC_LOG10_ROUTER_SPREAD_RANGE = (-3., -0.5)
+# softmax logits: from even blends to all but pure excitations
+SYNTHETIC_EXCITATION_LOGIT_RANGE = (-5., 5.)
+# room weights are U(0, 1) ** this, so a few rooms dominate, and different
+# ones each time; with 1, every instrument is in about the same average of
+# all of them
+SYNTHETIC_ROOM_EXPONENT = 8
+# the (dry, wet) weights, before normalize_synthetic
+SYNTHETIC_WET_DRY_RANGE = (-1., 1.)
 
 
 def random_synthetic_excitation(batch_size: int, device) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     one random excitation per instrument (see EXCITATIONS): a blend,
-    (batch, 1, 3), and a bow tension, (batch, 1, 1)
+    (batch, 1, 3), and a bow tension, (batch, 1, 1).  As in the model,
+    --excitation pins the blend.
     """
-    mix = torch.softmax(
-        torch.zeros(batch_size, 1, len(EXCITATIONS), device=device).uniform_(-2, 2), dim=-1)
+    mix = resolve_excitation_mix(torch.softmax(
+        torch.zeros(batch_size, 1, len(EXCITATIONS), device=device).uniform_(
+            *SYNTHETIC_EXCITATION_LOGIT_RANGE), dim=-1))
     bow_tension = compute_tension(
         torch.zeros(batch_size, 1, 1, device=device).uniform_(*TENSION_EXPONENT_RANGE))
     return mix, bow_tension
@@ -2592,30 +2684,37 @@ def random_synthetic_instrument(
     this layer draws its own.
 
     Randomly samples one layer's worth of known InstrumentDefinitionTensors
-    for self_supervised's synthetic-data parameter-recovery loss. Ranges
-    mirror Layer's own randomly-initialized parameters (i.e. "what a
-    plausible instrument looks like"), and mass/tension/filters reuse the
-    same compute_mass/compute_tension/compute_damping/compute_filters helpers the model
-    itself uses, so the known values stay in the same distribution family
-    the model is actually trying to recover, rather than drifting onto
-    their own convention -- in particular, known filters are low-pass by
+    for self_supervised's synthetic-data parameter-recovery loss, from the
+    fixed SYNTHETIC_*_RANGEs (and TENSION_EXPONENT_RANGE). mass/tension/damping/filters go through the same compute_*
+    helpers the model itself uses, so every known instrument is one the model
+    can represent -- in particular, known filters are low-pass by
     construction too (see compute_filters), not plain white noise.
     """
-    mass = compute_mass(torch.zeros(batch_size, n_nodes, 1, device=device).uniform_(-3, 3))
-    tension = compute_tension(torch.zeros(batch_size, n_nodes, 1, device=device).uniform_(*TENSION_EXPONENT_RANGE))
-    damping = compute_damping(
-        torch.zeros(batch_size, n_nodes, 1, device=device).uniform_(-3, 3), base_resonance)
+    def uniform(lo_hi: Tuple[float, float], *shape: int) -> torch.Tensor:
+        return torch.empty(batch_size, *shape, device=device).uniform_(*lo_hi)
 
-    filter_taps = torch.zeros(batch_size, n_nodes, n_filter_taps, device=device).uniform_(-0.01, 0.01)
-    filters = compute_filters(filter_taps, filter_size)
-    filters_mix = torch.zeros(batch_size, n_nodes, 2, device=device).uniform_(-0.01, 0.01)
+    def per_node(lo_hi: Tuple[float, float]) -> torch.Tensor:
+        """(batch, n_nodes, 1), uniform within a random sub-range of lo_hi per batch item"""
+        start, end = uniform(lo_hi, 1, 1), uniform(lo_hi, 1, 1)
+        return start + (end - start) * uniform((0., 1.), n_nodes, 1)
 
-    eye = torch.eye(n_nodes, device=device)
-    force_router = torch.zeros(batch_size, n_nodes, n_nodes, device=device).uniform_(-0.01, 0.01) + eye
-    tension_router = torch.zeros(batch_size, n_nodes, n_nodes, device=device).uniform_(-0.01, 0.01) + eye
+    mass = compute_mass(10 ** per_node(SYNTHETIC_LOG10_MASS_RANGE))
+    tension = compute_tension(per_node(TENSION_EXPONENT_RANGE))
+    damping = compute_damping(per_node(SYNTHETIC_DAMPING_RANGE), base_resonance)
 
-    gains = torch.zeros(batch_size, n_nodes, device=device).uniform_(0.5, 1.5)
-    output_gain = torch.zeros(batch_size, 1, device=device).uniform_(0.5, 1.5)
+    # only the taps' shape matters: filters are unit_norm'd when applied
+    filters = compute_filters(uniform((-1., 1.), n_nodes, n_filter_taps), filter_size)
+    filters_mix = uniform(SYNTHETIC_FILTERS_MIX_RANGE, n_nodes, 2)
+
+    def router() -> torch.Tensor:
+        spread = 10 ** uniform(SYNTHETIC_LOG10_ROUTER_SPREAD_RANGE, 1, 1)
+        return torch.eye(n_nodes, device=device) + spread * uniform((-1., 1.), n_nodes, n_nodes)
+
+    force_router = router()
+    tension_router = router()
+
+    gains = 10 ** per_node(SYNTHETIC_LOG10_GAIN_RANGE)[..., 0]
+    output_gain = 10 ** uniform(SYNTHETIC_LOG10_OUTPUT_GAIN_RANGE, 1)
 
     if excitation is None:
         excitation = random_synthetic_excitation(batch_size, device)
@@ -2727,9 +2826,9 @@ def normalize_synthetic(
     """
     Peak-normalizes synthetic examples, per batch item, to match the real
     AudioIterator batches (normalize=True, i.e. max_norm'd).  Random known
-    params put raw synthetic peaks anywhere from ~1e-3 to ~0.3, so without
-    this the model has to output a level ~10-60 dB lower for synthetic
-    examples than for real ones.
+    params put raw synthetic peaks anywhere over several orders of magnitude,
+    so without this the model would have to match an arbitrary level for
+    synthetic examples, unlike for real ones.
 
     synthesize_known_signal's output is linear in wet_dry_mix (the last
     stage, both with and without reverb), so the same 1/peak factor is
@@ -2742,7 +2841,7 @@ def normalize_synthetic(
 
 
 def instrument_param_loss(
-        known_cs: torch.Tensor, est_cs: torch.Tensor,
+        known_cs: Union[torch.Tensor, None], est_cs: Union[torch.Tensor, None],
         known_tension_mod: torch.Tensor, est_tension_mod: torch.Tensor,
         known_damp_mod: torch.Tensor, est_damp_mod: torch.Tensor,
         known_params: List[InstrumentDefinitionTensors],
@@ -2794,12 +2893,16 @@ def instrument_param_loss(
     many orders of magnitude wider than every other field here, so a plain
     L1 difference on raw tension values would swamp the loss and make
     every other term irrelevant by comparison.
+
+    known_cs and est_cs may both be None, to leave the forces out
+    (parallel_hierarchical.py compares its events itself).
     """
     loss = (
-        torch.abs(known_cs.sum(dim=1) - est_cs.sum(dim=1)).sum()
-        + torch.abs(known_tension_mod.sum(dim=1) - est_tension_mod.sum(dim=1)).sum()
+        torch.abs(known_tension_mod.sum(dim=1) - est_tension_mod.sum(dim=1)).sum()
         + torch.abs(known_damp_mod.sum(dim=1) - est_damp_mod.sum(dim=1)).sum()
     )
+    if known_cs is not None:
+        loss = loss + torch.abs(known_cs.sum(dim=1) - est_cs.sum(dim=1)).sum()
     # with --no-reverb, neither the known nor the estimated rooms, nor the
     # wet weight, are heard, so there's nothing there to recover; the dry
     # weight still is
@@ -3128,15 +3231,23 @@ def real_example_loss(model: 'InstrumentAutoencoder', batch: torch.Tensor) -> Tu
         resonance=resonance_stats(model.last_resonances))
 
 
-def make_synthetic_example(model: 'InstrumentAutoencoder', batch_size: int, device) -> dict:
+def make_synthetic_example(
+        model: 'InstrumentAutoencoder', batch_size: int, device, known_cs: torch.Tensor = None) -> dict:
     """
     known params/control signals -> known (peak-normalized) audio, for
-    self_supervised and self_supervised_only
+    self_supervised and self_supervised_only.  Every known value is drawn
+    from a fixed distribution (see SYNTHETIC_*_RANGE); `model` only supplies
+    shapes, constants and the (fixed, recorded) impulse responses.
+
+    known_cs: the forces to use, (batch, nodes, n_frames) or (batch, nodes,
+    n_samples), instead of random_synthetic_control_signals' raster
     """
     hyper = model.hyper_params
     n_nodes = model.n_nodes
-    known_cs, known_tension_mod, known_damp_mod = random_synthetic_control_signals(
+    raster_cs, known_tension_mod, known_damp_mod = random_synthetic_control_signals(
         batch_size=batch_size, n_nodes=n_nodes, n_frames=model.n_frames, device=device)
+    if known_cs is None:
+        known_cs = raster_cs
     known_excitation = random_synthetic_excitation(batch_size, device)
     known_params = [
         random_synthetic_instrument(
@@ -3145,8 +3256,8 @@ def make_synthetic_example(model: 'InstrumentAutoencoder', batch_size: int, devi
             excitation=known_excitation)
         for _ in range(model.n_layers)
     ]
-    known_rooms = torch.zeros(batch_size, model.verb.n_rooms, device=device).uniform_(0, 1)
-    known_wet_dry = torch.zeros(batch_size, 2, device=device).uniform_(-1, 1)
+    known_rooms = torch.rand(batch_size, model.verb.n_rooms, device=device) ** SYNTHETIC_ROOM_EXPONENT
+    known_wet_dry = torch.empty(batch_size, 2, device=device).uniform_(*SYNTHETIC_WET_DRY_RANGE)
 
     synthetic_audio = synthesize_known_signal(
         hyper=hyper,
@@ -3160,10 +3271,18 @@ def make_synthetic_example(model: 'InstrumentAutoencoder', batch_size: int, devi
         known_params=known_params, known_rooms=known_rooms, known_wet_dry=known_wet_dry)
 
 
+# the self-supervised modes' weight on the parameter-recovery loss
+# (instrument_param_loss), relative to the reconstruction loss.  Don't judge
+# it by the losses' values (at init, ~700 vs. ~5e4 with texture_stft): the
+# reconstruction's gradients, through the oscillators, are far larger, ~1e5
+# to 1e6x the parameter loss's in the encoder.  Set by --param-weight.
+PARAM_WEIGHT = 1.
+
+
 def synthetic_example_loss(model: 'InstrumentAutoencoder', example: dict) -> Tuple[torch.Tensor, torch.Tensor, dict]:
     """
-    (reconstruction loss, parameter-recovery loss, {terms and outputs}) for a
-    make_synthetic_example example
+    (reconstruction loss, parameter-recovery loss times PARAM_WEIGHT, {terms
+    and outputs}) for a make_synthetic_example example
     """
     synthetic_audio = example['synthetic_audio']
     _, synth_recon = model.forward(synthetic_audio)
@@ -3173,14 +3292,71 @@ def synthetic_example_loss(model: 'InstrumentAutoencoder', example: dict) -> Tup
 
     est_cs, est_tension_mod, est_damp_mod, est_params, est_rooms, est_wet_dry = \
         model.estimate_params(synthetic_audio)
-    param_loss = instrument_param_loss(
+    param_loss = PARAM_WEIGHT * instrument_param_loss(
         example['known_cs'], est_cs,
         example['known_tension_mod'], est_tension_mod,
         example['known_damp_mod'], est_damp_mod,
         example['known_params'], est_params,
         example['known_rooms'], est_rooms,
         example['known_wet_dry'], est_wet_dry)
-    return synth_recon_loss, param_loss, dict(synth_recon=synth_recon, synth_info_loss=synth_info_loss)
+    return synth_recon_loss, param_loss, dict(
+        synth_recon=synth_recon, synth_info_loss=synth_info_loss,
+        est_cs=est_cs, est_tension_mod=est_tension_mod, est_damp_mod=est_damp_mod)
+
+
+# the oldest logged results are deleted to keep each collection under this
+COLLECTION_SIZE_LIMIT_MB = 2048
+
+
+def make_collection(name: str) -> SqliteCollection:
+    """
+    where a training run's logged results go, <name>.sqlite.  SQLite, not
+    LMDB: conjure's LmdbCollection is opened without locking and shared, via
+    fork, with serve_conjure's worker, which can segfault if it reads the
+    feed while training writes (the more loggers, the likelier).
+    """
+    return SqliteCollection(path=f'{name}.sqlite', size_limit_mb=COLLECTION_SIZE_LIMIT_MB)
+
+
+def image_loggers(names: List[str], collection) -> List[conjure.Conjure]:
+    """loggers for (batch, rows, frames) images in [0, 1], showing the first example"""
+    return list(loggers(
+        names,
+        SupportedContentType.Spectrogram.value,
+        lambda x: x.data.cpu().numpy()[0],
+        collection,
+        NumpySerializer(),
+        NumpyDeserializer()))
+
+
+# the synthetic example's control signals, each known one followed by the
+# model's estimate of it, in log_synthetic_control's order.  (conjure looks
+# entries up by name prefix, so no logger's name may be a prefix of another's)
+SYNTHETIC_CONTROL_LOGGERS = [
+    'known-forces', 'est-forces',
+    'known-tensionmod', 'est-tensionmod',
+    'known-dampmod', 'est-dampmod',
+]
+
+
+@torch.no_grad()
+def log_synthetic_control(control_loggers: List[conjure.Conjure], example: dict, synth: dict):
+    """
+    Logs the first synthetic example's known and estimated control signals;
+    control_loggers are image_loggers(SYNTHETIC_CONTROL_LOGGERS, ...).  Nodes
+    aren't in the same order in the two (see instrument_param_loss), so only
+    timing is comparable between them, not rows.  Each image is scaled by its
+    own peak, so levels aren't either.
+    """
+    images = []
+    for name, to_image in (
+            ('cs', control_image),
+            ('tension_mod', signed_control_image),
+            ('damp_mod', signed_control_image)):
+        images.append(to_image(example[f'known_{name}'][:1]))
+        images.append(to_image(synth[f'est_{name}'][:1]))
+    for logger, image in zip(control_loggers, images):
+        logger(image)
 
 
 def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_keep: int, resume: str = None):
@@ -3195,7 +3371,7 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_
         samplerate=samplerate,
         normalize=True)
 
-    collection = LmdbCollection(path='parallel')
+    collection = make_collection('parallel')
 
     # random: the first example's estimated instrument, driven by a sparse
     # (4-8 event) random control signal instead of its own -- see
@@ -3207,13 +3383,7 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_
         collection)
 
     # the first example's (nodes, frames) control signal, see control_image
-    control_logger, = loggers(
-        ['control'],
-        SupportedContentType.Spectrogram.value,
-        lambda x: x.data.cpu().numpy()[0],
-        collection,
-        NumpySerializer(),
-        NumpyDeserializer())
+    control_logger, = image_loggers(['control'], collection)
 
     serve_conjure([
         orig_audio,
@@ -3281,19 +3451,26 @@ def self_supervised(
         samplerate=samplerate,
         normalize=True)
 
-    collection = LmdbCollection(path='parallel_self_supervised')
+    collection = make_collection('parallel_self_supervised')
 
     recon_audio, orig_audio, synth_audio, synth_recon_audio = loggers(
-        ['recon', 'orig', 'synth', 'synth-recon'],
+        ['recon', 'orig', 'synth-orig', 'synth-recon'],
         'audio/wav',
         encode_audio,
         collection)
 
+    # the first real example's estimated control signal, as in train_ae, and
+    # the first synthetic example's known and estimated ones
+    control_logger, = image_loggers(['control'], collection)
+    synth_control_loggers = image_loggers(SYNTHETIC_CONTROL_LOGGERS, collection)
+
     serve_conjure([
         orig_audio,
         recon_audio,
+        control_logger,
         synth_audio,
         synth_recon_audio,
+        *synth_control_loggers,
     ],
         port=9998,
         n_workers=1,
@@ -3314,6 +3491,7 @@ def self_supervised(
         real_loss, real = real_example_loss(analysis_model, batch)
         recon = real['recon']
         recon_audio(max_norm(recon[0, ...]))
+        control_logger(control_image(real['control_signal'][:1].detach()))
 
         # --- synthetic example: known params/control signals -> known audio ---
         example = make_synthetic_example(analysis_model, batch.shape[0], batch.device)
@@ -3323,6 +3501,7 @@ def self_supervised(
         synth_recon_loss, param_loss, synth = synthetic_example_loss(analysis_model, example)
         synth_recon = synth['synth_recon']
         synth_recon_audio(max_norm(synth_recon[0, ...]))
+        log_synthetic_control(synth_control_loggers, example, synth)
 
         loss = real_loss + synth_recon_loss + param_loss
 
@@ -3363,17 +3542,21 @@ def self_supervised_only(
     model_kwargs = make_model_kwargs(n_samples, n_nodes, n_layers, n_to_keep)
     analysis_model = InstrumentAutoencoder(**model_kwargs).to(device)
 
-    collection = LmdbCollection(path='parallel_self_supervised_only')
+    collection = make_collection('parallel_self_supervised_only')
 
     synth_audio, synth_recon_audio = loggers(
-        ['synth', 'synth-recon'],
+        ['synth-orig', 'synth-recon'],
         'audio/wav',
         encode_audio,
         collection)
 
+    # the first example's known and estimated control signals
+    synth_control_loggers = image_loggers(SYNTHETIC_CONTROL_LOGGERS, collection)
+
     serve_conjure([
         synth_audio,
         synth_recon_audio,
+        *synth_control_loggers,
     ],
         port=9998,
         n_workers=1,
@@ -3395,6 +3578,7 @@ def self_supervised_only(
         synth_recon_loss, param_loss, synth = synthetic_example_loss(analysis_model, example)
         synth_recon = synth['synth_recon']
         synth_recon_audio(max_norm(synth_recon[0, ...]))
+        log_synthetic_control(synth_control_loggers, example, synth)
 
         loss = synth_recon_loss + param_loss
 
@@ -3479,7 +3663,7 @@ def overfit_autoencoder(n_nodes: int, n_samples: int, n_layers: int, n_to_keep: 
         logger_factory=logger_factory,
         training_loop_hook=training_loop_hook,
         model_eval=model_eval,
-        collection_name='parallel',
+        collection=make_collection('parallel'),
         learning_rate=LEARNING_RATE,
         web_components_version=WEB_COMPONENTS_VERSION,
         port=9998
@@ -4106,7 +4290,7 @@ def overfit_osc(
         model=controller,
         loss_func=loss_func,
         model_eval=model_eval,
-        collection_name='parallel',
+        collection=make_collection('parallel'),
         logger_factory=logger_factory,
         training_loop_hook=training_loop_hook,
         web_components_version=WEB_COMPONENTS_VERSION,
@@ -4178,10 +4362,16 @@ if __name__ == '__main__':
         help='overfit_direct only: the public S3 bucket each exported instrument is also uploaded to, '
              "for short `?uri=` share links (created if it doesn't exist); '' disables uploads")
     parser.add_argument(
-        '--loss', choices=['multiband', 'pointcloud', 'hybrid'], default=LOSS,
+        '--loss', choices=['multiband', 'pointcloud', 'hybrid', 'texture', 'texture_stft'], default=LOSS,
         help="reconstruction loss, in every mode: 'multiband' spectrogram L1, the matching pursuit "
-             "'pointcloud' loss (see LOSS and modules/mp_pointcloud_loss.py), or 'hybrid', their "
-             "weighted sum (see --pointcloud-weight)")
+             "'pointcloud' loss (see LOSS and modules/mp_pointcloud_loss.py), 'hybrid', their "
+             "weighted sum (see --pointcloud-weight), 'texture', McDermott et al.'s sound texture "
+             "statistics alone, without the information loss (see modules/texture_loss.py), or "
+             "'texture_stft', spectrogram L1 plus the texture statistics (see --texture-weight)")
+    parser.add_argument(
+        '--texture-weight', type=float, default=TEXTURE_WEIGHT,
+        help='--loss texture/texture_stft only: scale of the texture loss, relative to the spectrogram L1 '
+             '(texture_stft), the sparsity penalty and, if self-supervised, the parameter loss')
     parser.add_argument(
         '--mp-dict-path', default=None,
         help="--loss pointcloud/hybrid and --encoder mp only: .npz of dictionaries from "
@@ -4209,6 +4399,10 @@ if __name__ == '__main__':
     parser.add_argument(
         '--relation-k', type=int, default=RELATION_K,
         help="--relation-pairs local only: neighbors per event")
+    parser.add_argument(
+        '--param-weight', type=float, default=PARAM_WEIGHT,
+        help='self_supervised/self_supervised_only: weight of the parameter-recovery loss, relative to '
+             "the reconstruction loss, whose gradients are much larger (see PARAM_WEIGHT)")
 
     parser.add_argument(
         '--resume', default=None,
@@ -4226,10 +4420,15 @@ if __name__ == '__main__':
     LOSS = args.loss
     MP_DICT_PATH = args.mp_dict_path
     POINTCLOUD_WEIGHT = args.pointcloud_weight
+    TEXTURE_WEIGHT = args.texture_weight
+    if LOSS == 'texture':
+        # see LOSS
+        INFORMATION_COEFF = 0
     LEVEL_WEIGHT = args.level_weight
     RELATION_WEIGHT = args.relation_weight
     RELATION_PAIRS = args.relation_pairs
     RELATION_K = args.relation_k
+    PARAM_WEIGHT = args.param_weight
     ENCODER_ARCH = args.encoder
     USE_REVERB = not args.no_reverb
     INTEGRATOR = args.integrator

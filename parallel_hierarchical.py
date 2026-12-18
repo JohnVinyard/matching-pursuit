@@ -55,7 +55,7 @@ L1 is divided by the target's at that level (per example), and the levels
 and examples are averaged.  A misplaced event still overlaps its target once
 both are blurred enough, so its position gets a gradient toward it; plain
 spectrogram L1 mostly just tells it to get quieter.  --loss multiband /
-pointcloud / hybrid fall back to parallel.py's losses instead.
+pointcloud / hybrid / texture_stft fall back to parallel.py's losses instead.
 
 Everything else -- the encoders, the hypernetworks, execute_parallel_layer,
 reverb, TrainingGuard -- is parallel.py's own code,
@@ -68,11 +68,23 @@ on one random node, as hard as the decoded events' peak force times a
 random factor in RANDOM_EVENT_AMPLITUDE -- rendered by the same strike
 renderer.
 
+The self-supervised modes mirror parallel.py's: synthetic audio is rendered
+from a known, random instrument and known, random events, encoded and
+resynthesized like any other example, and the estimated instrument and events
+are also compared with the known ones.  `self_supervised` adds that to
+`train`'s real examples, and `self_supervised_only` has no real examples.
+The one difference is how forces are compared: as events, by how far force
+has to move in time to turn one set into the other (event_loss), rather than
+frame by frame.
+
     python parallel_hierarchical.py --mode overfit
     python parallel_hierarchical.py --mode train
+    python parallel_hierarchical.py --mode self_supervised
+    python parallel_hierarchical.py --mode self_supervised_only
 """
 import math
 from argparse import ArgumentParser, BooleanOptionalAction
+from itertools import repeat
 from random import randint
 from typing import List, Tuple
 
@@ -84,7 +96,7 @@ from torch.optim import Adam, Optimizer
 
 import conjure
 from conjure import (
-    LmdbCollection, SupportedContentType, NumpySerializer, NumpyDeserializer,
+    SupportedContentType, NumpySerializer, NumpyDeserializer,
     IdentitySerializer, IdentityDeserializer, loggers, serve_conjure)
 from conjure.logger import encode_audio
 
@@ -119,10 +131,28 @@ RANDOM_N_EVENTS = (4, 16)
 # the tension/damping modulation rasters (parallel.py's own values)
 MOD_N_TO_KEEP = 16
 
+# the self-supervised modes' known events: how many (at most the tree's
+# leaves; the range parallel.random_synthetic_control_signals uses), and the
+# range each one's force is drawn from
+SYNTHETIC_N_EVENTS = (16, 32)
+SYNTHETIC_EVENT_AMPLITUDE = (0.1, 1.0)
+# weight on event_loss, relative to the rest of the parameter loss
+EVENT_WEIGHT = 1.
+# weight on the whole parameter loss, relative to the reconstruction loss.
+# Don't judge it by the losses' values (at init, ~600 for the parameter loss
+# and ~1 for the blur loss): the reconstruction's gradients, through the
+# oscillators, are far larger, ~1e3x the parameter loss's in the encoder with
+# the blur loss, and ~1e7x with parallel.py's summed multiband loss
+PARAM_WEIGHT = 1.
+
 # the reconstruction loss: 'blur' (this script's, see the module docstring)
-# or one of parallel.py's ('multiband', 'pointcloud', 'hybrid', see
-# parallel.LOSS)
+# or one of parallel.py's ('multiband', 'pointcloud', 'hybrid',
+# 'texture_stft', see parallel.LOSS)
 LOSS = 'blur'
+# weight on parallel.information_loss.  Not parallel.INFORMATION_COEFF, which
+# is sized for its summed spectrogram loss (~1e4): the blur loss is relative,
+# as the information loss is, so here ~1 is already a comparable weight
+INFORMATION_COEFF = 0
 # blur loss: which axes the levels blur ('both', 'time', 'freq', 'none'),
 # and whether each blurred level is rescaled to the unblurred total
 BLUR = 'both'
@@ -135,7 +165,7 @@ SAMPLERATE = 22050
 CONTROL_RATE = 512
 N_SAMPLES = 2 ** 17
 N_LAYERS = 2
-PORT = 9996
+PORT = 9991
 COLLECTION = 'parallel_hierarchical'
 
 
@@ -644,7 +674,7 @@ def loss_func(target: torch.Tensor, recon: torch.Tensor) -> torch.Tensor:
 def reconstruction_loss(target: torch.Tensor, recon: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """the reconstruction loss (LOSS), plus parallel.py's information loss: (loss, info_loss)"""
     info_loss = P.information_loss(target, P.maybe_max_norm(recon))
-    loss = loss_func(target, P.maybe_max_norm(recon)) + info_loss * P.INFORMATION_COEFF
+    loss = loss_func(target, P.maybe_max_norm(recon)) + info_loss * INFORMATION_COEFF
     return loss, info_loss
 
 
@@ -702,7 +732,7 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, args,
         samplerate=samplerate,
         normalize=True)
 
-    collection = LmdbCollection(path=COLLECTION)
+    collection = P.make_collection(COLLECTION)
 
     recon_audio, orig_audio, random_audio = loggers(
         ['recon', 'orig', 'random'],
@@ -756,6 +786,222 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, args,
             guard.format_diagnostics())
 
 
+def random_synthetic_events(
+        batch_size: int, n_nodes: int, n_leaves: int, device) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    known events, as the tree decodes them: positions (batch, n_events), and
+    forces (batch, n_events, n_nodes).  Each strikes one random node, as in
+    parallel.random_synthetic_control_signals' sparse rasters, at a random
+    (continuous) position in the segment.  There are never more than the
+    tree has leaves to represent.
+    """
+    lo, hi = SYNTHETIC_N_EVENTS
+    n_events = randint(min(lo, n_leaves), min(hi, n_leaves))
+    positions = torch.rand(batch_size, n_events, device=device)
+    nodes = torch.randint(0, n_nodes, (batch_size, n_events), device=device)
+    amps = torch.empty(batch_size, n_events, 1, device=device).uniform_(*SYNTHETIC_EVENT_AMPLITUDE)
+    return positions, F.one_hot(nodes, n_nodes).to(amps.dtype) * amps
+
+
+@torch.no_grad()
+def make_synthetic_example(model: HierarchicalInstrumentAutoencoder, batch_size: int) -> dict:
+    """
+    parallel.make_synthetic_example, driven by known events, rendered by the
+    tree's own strike renderer, rather than a per-frame raster
+    """
+    positions, amps = random_synthetic_events(batch_size, model.n_nodes, model.n_leaves, device)
+    example = P.make_synthetic_example(
+        model, batch_size, device, known_cs=model.control.render(positions, amps))
+    return dict(known_positions=positions, known_event_forces=amps, **example)
+
+
+def event_loss(
+        known_positions: torch.Tensor, known_forces: torch.Tensor,
+        est_positions: torch.Tensor, est_forces: torch.Tensor) -> torch.Tensor:
+    """
+    positions: (batch, n_events), forces: (batch, n_events, n_nodes), where
+    the known and estimated n_events may differ.  Returns the 1D Wasserstein
+    distance between the two sets of events along time, in units of force *
+    segment lengths, summed over the batch.
+
+    This stands in for parallel.instrument_param_loss's force term, the L1
+    between per-frame forces summed over nodes.  It's likewise invariant to
+    the order of the nodes (forces are summed over them) and, here, of the
+    events.  But an L1 says nothing about which way to move a misplaced
+    event, where this has a constant pull on it toward where force is
+    missing, however far away that is.
+
+    With equal total force, the distance is the area between the two
+    cumulative forces.  Otherwise, it depends on which end they accumulate
+    from, so this averages the two: then a missing (or extra) event costs
+    half its force, wherever it is in the segment.
+    """
+    known_mass, est_mass = known_forces.sum(dim=-1), est_forces.sum(dim=-1)
+    # zero-force events at both ends, so the area covers the whole segment
+    ends = torch.tensor([[0., 1.]], device=est_positions.device).expand(est_positions.shape[0], 2)
+    positions = torch.cat([ends, known_positions, est_positions], dim=1)
+    mass = torch.cat([torch.zeros_like(ends), known_mass, -est_mass], dim=1)
+
+    positions, order = torch.sort(positions, dim=1)
+    cumulative = torch.cumsum(torch.gather(mass, 1, order), dim=1)
+    from_start = cumulative[:, :-1]
+    from_end = cumulative[:, -1:] - from_start
+    return (0.5 * (from_start.abs() + from_end.abs()) * torch.diff(positions, dim=1)).sum()
+
+
+def synthetic_example_loss(
+        model: HierarchicalInstrumentAutoencoder, example: dict) -> Tuple[torch.Tensor, torch.Tensor, dict]:
+    """
+    (reconstruction loss, (weighted) parameter-recovery loss, {terms and
+    outputs}) for a make_synthetic_example example
+    """
+    target = example['synthetic_audio']
+    est, recon = model.forward(target)
+    recon_loss, info_loss = reconstruction_loss(P.maybe_max_norm(target), recon)
+
+    events = event_loss(
+        example['known_positions'], example['known_event_forces'],
+        est['positions'][-1], est['leaf_forces'])
+    instrument = P.instrument_param_loss(
+        None, None,
+        example['known_tension_mod'], est['tension_mod'],
+        example['known_damp_mod'], est['damp_mod'],
+        example['known_params'], est['params_list'],
+        example['known_rooms'], est['rooms'],
+        example['known_wet_dry'], est['wet_dry'])
+    param_loss = PARAM_WEIGHT * (EVENT_WEIGHT * events + instrument)
+    return recon_loss, param_loss, dict(
+        est=est, recon=recon, info_loss=info_loss, event_loss=events, instrument_loss=instrument)
+
+
+def log_synthetic_control(control_loggers: List[conjure.Conjure], example: dict, est: dict, n_frames: int):
+    """
+    parallel.log_synthetic_control: the first synthetic example's known and
+    estimated forces (each frame's peak) and modulation rasters
+    """
+    P.log_synthetic_control(
+        control_loggers,
+        dict(
+            known_cs=forces_image(example['known_cs'][:1], n_frames),
+            known_tension_mod=example['known_tension_mod'],
+            known_damp_mod=example['known_damp_mod']),
+        dict(
+            est_cs=forces_image(est['forces'][:1].detach(), n_frames),
+            est_tension_mod=est['tension_mod'].detach(),
+            est_damp_mod=est['damp_mod'].detach()))
+
+
+def self_supervised(
+        batch_size: int, n_nodes: int, n_samples: int, n_layers: int, args,
+        resume: str = None, real_examples: bool = True):
+    """
+    parallel.self_supervised: each step has a batch of real examples, handled
+    exactly as in train_ae, and one of synthetic examples, whose known
+    instrument and events are also compared with the model's estimates of
+    them (see synthetic_example_loss).
+
+    real_examples=False is parallel.self_supervised_only: synthetic examples
+    alone, to check whether the model can recover known parameters at all.
+    """
+    mode = 'self_supervised' if real_examples else 'self_supervised_only'
+
+    model_kwargs = make_model_kwargs(n_samples, n_nodes, n_layers, args)
+    model = HierarchicalInstrumentAutoencoder(**model_kwargs).to(device)
+    print(
+        f'{mode}; loss {LOSS}' + (f' (blur {BLUR})' if LOSS == 'blur' else '') + '; '
+        f'param weight {PARAM_WEIGHT:g}; '
+        f'{model.n_leaves} events per example ({args.n_levels} levels x branching {args.branching}); '
+        f'excitation {P.FIXED_EXCITATION or "learned"}')
+
+    collection = P.make_collection(f'{COLLECTION}_{mode}')
+
+    synth_audio, synth_recon_audio = loggers(
+        ['synth-orig', 'synth-recon'], 'audio/wav', encode_audio, collection)
+    synth_control_loggers = P.image_loggers(P.SYNTHETIC_CONTROL_LOGGERS, collection)
+    all_loggers = [synth_audio, synth_recon_audio, *synth_control_loggers]
+
+    if real_examples:
+        recon_audio, orig_audio = loggers(['recon', 'orig'], 'audio/wav', encode_audio, collection)
+        forces_logger, positions_logger = control_loggers(collection)
+        all_loggers = [orig_audio, recon_audio, forces_logger, positions_logger, *all_loggers]
+        batches = iter(AudioIterator(
+            batch_size=batch_size,
+            n_samples=n_samples,
+            samplerate=SAMPLERATE,
+            normalize=True))
+    else:
+        batches = repeat(None)
+
+    serve_conjure(
+        all_loggers,
+        port=PORT,
+        n_workers=1,
+        web_components_version=P.WEB_COMPONENTS_VERSION
+    )
+
+    optim = Adam(model.parameters(), lr=P.LEARNING_RATE)
+    guard = P.TrainingGuard(mode, model, optim, model_kwargs)
+    if resume:
+        guard.resume(resume)
+
+    for batch in batches:
+        optim.zero_grad()
+        inputs, losses, report = {}, {}, []
+
+        # each half is backpropagated on its own, which gives the same
+        # gradients as their sum would, but frees the first's graph before
+        # building the second's
+
+        # --- real examples: identical to train_ae ---
+        if real_examples:
+            batch = batch.view(-1, 1, n_samples).to(device)
+            orig_audio(batch[0, ...])
+            est, recon = model.forward(batch)
+            real_loss, real_info = reconstruction_loss(batch, recon)
+            real_loss.backward()
+
+            recon_audio(max_norm(recon[0, ...].detach()))
+            log_control(model, est, forces_logger, positions_logger)
+            inputs.update(batch=batch, recon=recon.detach())
+            losses.update(real=real_loss.detach())
+            report += [
+                'real_info', real_info.item(),
+                'real_norm', P.avg_norm(batch).item(),
+                'recon_norm', P.avg_norm(recon.detach()).item(),
+                tree_summary(est)]
+            del est, recon, real_loss, real_info
+
+        # --- synthetic examples: known params/events -> known audio ---
+        example = make_synthetic_example(model, batch_size)
+        synthetic_audio = example['synthetic_audio']
+        synth_audio(synthetic_audio[0, ...])
+
+        synth_recon_loss, param_loss, synth = synthetic_example_loss(model, example)
+        (synth_recon_loss + param_loss).backward()
+
+        synth_recon = synth['recon'].detach()
+        synth_recon_audio(max_norm(synth_recon[0, ...]))
+        log_synthetic_control(synth_control_loggers, example, synth['est'], model.n_frames)
+        inputs.update(synth_recon=synth_recon, **example)
+        losses.update(synth_recon=synth_recon_loss.detach(), param=param_loss.detach())
+        report += [
+            'synth_info', synth['info_loss'].item(),
+            'synth_norm', P.avg_norm(synthetic_audio).item(),
+            'synth_recon_norm', P.avg_norm(synth_recon).item(),
+            'synth', tree_summary(synth['est'])]
+
+        if not guard(inputs, losses):
+            continue
+
+        print(
+            guard.step,
+            *(f'{name} {value.item():.5g}' for name, value in losses.items()),
+            f'(unweighted: events {synth["event_loss"].item():.4g}, '
+            f'instrument {synth["instrument_loss"].item():.4g})',
+            *report,
+            guard.format_diagnostics())
+
+
 def overfit_autoencoder(n_nodes: int, n_samples: int, n_layers: int, args):
     model = HierarchicalInstrumentAutoencoder(
         **make_model_kwargs(n_samples, n_nodes, n_layers, args)).to(device)
@@ -805,7 +1051,7 @@ def overfit_autoencoder(n_nodes: int, n_samples: int, n_layers: int, args):
         logger_factory=logger_factory,
         training_loop_hook=training_loop_hook,
         model_eval=model_eval,
-        collection_name=COLLECTION,
+        collection=P.make_collection(COLLECTION),
         learning_rate=P.LEARNING_RATE,
         web_components_version=P.WEB_COMPONENTS_VERSION,
         port=PORT
@@ -815,7 +1061,8 @@ def overfit_autoencoder(n_nodes: int, n_samples: int, n_layers: int, args):
 if __name__ == '__main__':
 
     parser = ArgumentParser()
-    parser.add_argument('--mode', choices=['train', 'overfit'], required=True)
+    parser.add_argument(
+        '--mode', choices=['train', 'overfit', 'self_supervised', 'self_supervised_only'], required=True)
 
     # the event tree
     parser.add_argument('--branching', type=int, default=BRANCHING)
@@ -840,7 +1087,7 @@ if __name__ == '__main__':
         help="pin the excitation mix to this one excitation (one-hot) instead of learning it "
              "('impulse' gives the event positions the cleanest gradients, see parallel_cont.py)")
     parser.add_argument(
-        '--loss', choices=['blur', 'multiband', 'pointcloud', 'hybrid'], default=LOSS,
+        '--loss', choices=['blur', 'multiband', 'pointcloud', 'hybrid', 'texture_stft'], default=LOSS,
         help="reconstruction loss: 'blur' (multiscale blurred mel L1, see the module docstring), "
              "or one of parallel.py's (see parallel.LOSS)")
     parser.add_argument(
@@ -856,13 +1103,24 @@ if __name__ == '__main__':
         '--encoder', choices=['conv', 'unet', 'transformer', 'mp'], default=P.ENCODER_ARCH,
         help='the encoder (see parallel.ENCODER_ARCH)')
     parser.add_argument('--pointcloud-weight', type=float, default=P.POINTCLOUD_WEIGHT)
+    parser.add_argument(
+        '--texture-weight', type=float, default=P.TEXTURE_WEIGHT,
+        help='--loss texture_stft only: weight of the texture loss, added to the spectrogram L1 loss')
+    parser.add_argument(
+        '--param-weight', type=float, default=PARAM_WEIGHT,
+        help='self_supervised/self_supervised_only: weight of the parameter loss, relative to the '
+             "reconstruction loss, whose gradients are much larger (see PARAM_WEIGHT)")
+    parser.add_argument(
+        '--event-weight', type=float, default=EVENT_WEIGHT,
+        help="self_supervised/self_supervised_only: weight of the events' positions and forces within "
+             'the parameter loss (see event_loss)')
     parser.add_argument('--level-weight', type=float, default=P.LEVEL_WEIGHT)
     parser.add_argument('--relation-weight', type=float, default=P.RELATION_WEIGHT)
     parser.add_argument('--relation-pairs', choices=['local', 'random', 'all'], default=P.RELATION_PAIRS)
     parser.add_argument('--relation-k', type=int, default=P.RELATION_K)
     parser.add_argument(
         '--resume', default=None,
-        help='train only: a checkpoint .pt (see parallel.TrainingGuard) to restore from')
+        help='every mode but overfit: a checkpoint .pt (see parallel.TrainingGuard) to restore from')
 
     args = parser.parse_args()
 
@@ -876,11 +1134,14 @@ if __name__ == '__main__':
     LOSS = args.loss
     BLUR = args.blur
     MASS_PRESERVING = args.mass_preserving
+    PARAM_WEIGHT = args.param_weight
+    EVENT_WEIGHT = args.event_weight
     # parallel.py's own loss, when it's one of its
     if LOSS != 'blur':
         P.LOSS = LOSS
     P.MP_DICT_PATH = args.mp_dict_path
     P.POINTCLOUD_WEIGHT = args.pointcloud_weight
+    P.TEXTURE_WEIGHT = args.texture_weight
     P.LEVEL_WEIGHT = args.level_weight
     P.RELATION_WEIGHT = args.relation_weight
     P.RELATION_PAIRS = args.relation_pairs
@@ -901,6 +1162,17 @@ if __name__ == '__main__':
             n_layers=N_LAYERS,
             args=args,
             resume=args.resume)
+    elif args.mode in ('self_supervised', 'self_supervised_only'):
+        # parallel.py's batch sizes
+        real_examples = args.mode == 'self_supervised'
+        self_supervised(
+            batch_size=2 if real_examples else 1,
+            n_nodes=P.N_NODES,
+            n_samples=N_SAMPLES,
+            n_layers=N_LAYERS,
+            args=args,
+            resume=args.resume,
+            real_examples=real_examples)
     elif args.mode == 'overfit':
         overfit_autoencoder(
             n_nodes=P.N_NODES,

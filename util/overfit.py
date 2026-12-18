@@ -11,6 +11,7 @@ from .playable import encode_audio
 from torch.optim import Adam, Optimizer
 import conjure
 from conjure import serve_conjure
+from conjure.storage import Collection
 from itertools import count
 
 
@@ -44,20 +45,28 @@ def overfit_model(
         n_samples: int,
         model: nn.Module,
         loss_func: LossFunc,
-        collection_name: PathLike,
+        collection_name: PathLike = None,
         learning_rate: float = 1e-3,
         logger_factory: LoggerFactory = add_loggers,
         training_loop_hook: TrainingLoopHook = default_training_loop_hook,
         model_eval: ModelEval = default_model_eval,
         device=device,
         web_components_version='0.0.101',
-        port: int = 9999):
+        port: int = 9999,
+        collection: Collection = None):
+    """
+    Results are logged to `collection`, or, if it's not given, to an
+    LmdbCollection at `collection_name`.
+    """
+    if collection is None and collection_name is None:
+        raise ValueError('one of collection or collection_name is required')
 
     target = get_one_audio_segment(n_samples).to(device)
 
     model = model.to(device)
     optimizer = Adam(model.parameters(), lr=learning_rate)
-    collection = conjure.LmdbCollection(path=collection_name)
+    if collection is None:
+        collection = conjure.LmdbCollection(path=collection_name)
 
     t, r = conjure.loggers(
         ['target', 'recon', ],
