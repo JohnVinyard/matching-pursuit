@@ -43,6 +43,7 @@ from matplotlib import pyplot as plt
 from util.weight_init import make_initializer
 from modules.mp_pointcloud_loss import MPPointCloudLoss, MultibandMatchingPursuit
 from modules.texture_loss import TextureLoss
+from modules.patch_loss import PatchLoss
 from sample_rate_dho import impulse_excitation, linear_recurrence, noise_excitation, sawtooth_excitation
 
 Solution = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
@@ -2486,11 +2487,24 @@ spiking = SpikingModel(64, 64, 64, 64, 64).to(device)
 #                   statistics what they sound like where the L1 alone would
 #                   settle for something quiet or blurred.  Keeps the
 #                   information loss, as the other spectrogram losses do.
+#   'patch_stft' -- dense_loss + PATCH_WEIGHT * the mel patch loss
+#                   (modules/patch_loss.py): overlapping, unit-norm patches
+#                   of the log mel spectrogram, each compared to the patch
+#                   at the same position, costing the mean distance between
+#                   them.  Compares local shape regardless of level, so quiet
+#                   detail counts about as much as loud; dense_loss supplies
+#                   level.
 LOSS = 'multiband'
 # the texture loss is ~50 for noise at the target's level, where dense_loss is
 # ~5e4, so this puts it on the scale SPARSITY_LOSS_COEFF was chosen for.  Set
 # by --texture-weight.
 TEXTURE_WEIGHT = 1000.
+# the patch loss is ~1 for noise at the target's level (0 for a perfect
+# match, ~0.16 for the target shifted by ~0.23 s, ~0.02 for it at half
+# level: log1p isn't scale-invariant), where dense_loss is ~3e4
+# per example, so this puts them on an equal footing for noise.  Set by
+# --patch-weight.
+PATCH_WEIGHT = 3e4
 MP_DICT_PATH = None
 POINTCLOUD_WEIGHT = 1.
 # the point cloud loss's pairwise "relationship" (texture) term, added
@@ -2532,6 +2546,17 @@ def texture_loss() -> TextureLoss:
     return _TEXTURE_LOSS
 
 
+# built lazily, like _TEXTURE_LOSS
+_PATCH_LOSS = None
+
+
+def patch_loss() -> PatchLoss:
+    global _PATCH_LOSS
+    if _PATCH_LOSS is None:
+        _PATCH_LOSS = PatchLoss(samplerate=22050).to(device)
+    return _PATCH_LOSS
+
+
 def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """a: the target, b: the reconstruction, each (batch, 1, n_samples)"""
 
@@ -2552,6 +2577,11 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         # dense_loss sums over the batch, where the texture loss averages, so
         # this keeps their balance the same for any batch size
         return dense_loss(a, b) + TEXTURE_WEIGHT * a.shape[0] * loss
+
+    if LOSS == 'patch_stft':
+        loss, _ = patch_loss()(a, b)
+        # as for texture_stft, keep the balance the same for any batch size
+        return dense_loss(a, b) + PATCH_WEIGHT * a.shape[0] * loss
 
     return dense_loss(a, b)
 
@@ -2840,6 +2870,16 @@ def normalize_synthetic(
     return audio * scale[:, None, None], wet_dry_mix * scale[:, None]
 
 
+# instrument_param_loss's weight on its forces term, relative to the rest of
+# it (the instrument).  That term is an L1 summed over every frame (256 at
+# 2 ** 17 samples), so unweighted, its gradient into the shared encoder was
+# ~500x that of every instrument term together (at init, measured on
+# synthetic examples), and decided almost alone what the encoder learned from
+# the parameter loss.  This puts them on about an equal footing.  Set by
+# --force-weight.
+FORCE_WEIGHT = 0.002
+
+
 def instrument_param_loss(
         known_cs: Union[torch.Tensor, None], est_cs: Union[torch.Tensor, None],
         known_tension_mod: torch.Tensor, est_tension_mod: torch.Tensor,
@@ -2894,7 +2934,8 @@ def instrument_param_loss(
     L1 difference on raw tension values would swamp the loss and make
     every other term irrelevant by comparison.
 
-    known_cs and est_cs may both be None, to leave the forces out
+    The forces term is weighted by FORCE_WEIGHT.  known_cs and est_cs may
+    both be None, to leave the forces out
     (parallel_hierarchical.py compares its events itself).
     """
     loss = (
@@ -2902,7 +2943,7 @@ def instrument_param_loss(
         + torch.abs(known_damp_mod.sum(dim=1) - est_damp_mod.sum(dim=1)).sum()
     )
     if known_cs is not None:
-        loss = loss + torch.abs(known_cs.sum(dim=1) - est_cs.sum(dim=1)).sum()
+        loss = loss + FORCE_WEIGHT * torch.abs(known_cs.sum(dim=1) - est_cs.sum(dim=1)).sum()
     # with --no-reverb, neither the known nor the estimated rooms, nor the
     # wet weight, are heard, so there's nothing there to recover; the dry
     # weight still is
@@ -3083,12 +3124,16 @@ class TrainingGuard:
       - MAX_CONSECUTIVE_BAD_STEPS in a row: stop, pointing at the last checkpoint
     """
 
-    def __init__(self, mode: str, model: nn.Module, optim: Optimizer, model_kwargs: dict):
+    def __init__(
+            self, mode: str, model: nn.Module, optim: Optimizer, model_kwargs: dict,
+            adversary: 'Adversary' = None):
         stamp = time.strftime('%Y%m%d-%H%M%S')
         self.mode = mode
         self.model = model
         self.optim = optim
         self.model_kwargs = model_kwargs
+        # checkpointed and restored with the model, if given
+        self.adversary = adversary
         self.checkpoint_dir = os.path.join(CHECKPOINT_ROOT, mode, stamp)
         self.dump_dir = os.path.join(NAN_DUMP_ROOT, mode, stamp)
         self.step = 0
@@ -3109,6 +3154,11 @@ class TrainingGuard:
         state = torch.load(path, map_location=device, weights_only=False)
         self.model.load_state_dict(state['model'])
         self.optim.load_state_dict(state['optim'])
+        if self.adversary is not None:
+            if state.get('adversary') is not None:
+                self.adversary.load_state_dict(state['adversary'])
+            else:
+                print(f'{path} has no discriminator; starting a new one')
         self.step = state['step']
         self.last_checkpoint = path
         print(f'resumed from {path} at step {self.step}')
@@ -3123,6 +3173,7 @@ class TrainingGuard:
             optim=self.optim.state_dict(),
             model_kwargs=self.model_kwargs,
             config=run_config(),
+            adversary=None if self.adversary is None else self.adversary.state_dict(),
             **extra), path)
 
     def checkpoint(self):
@@ -3273,10 +3324,22 @@ def make_synthetic_example(
 
 # the self-supervised modes' weight on the parameter-recovery loss
 # (instrument_param_loss), relative to the reconstruction loss.  Don't judge
-# it by the losses' values (at init, ~700 vs. ~5e4 with texture_stft): the
-# reconstruction's gradients, through the oscillators, are far larger, ~1e5
-# to 1e6x the parameter loss's in the encoder.  Set by --param-weight.
-PARAM_WEIGHT = 1.
+# it by the losses' values (at init, ~560 vs. ~3e4 with multiband, ~50x): the
+# reconstruction's gradients, through the oscillators, are far larger.
+# Measured at init (self_supervised_only defaults, unweighted, multiband),
+# the ratio of the two gradients' norms per parameter tensor -- what matters
+# under Adam, which normalizes each parameter separately -- has a median of
+# ~4e7 and a 10th percentile of ~2e3, so with a weight of 1 the parameter
+# loss steered almost nothing but room_mix.  With 1e6:
+#   - most of the encoder: reconstruction still ~30-40x larger, so the
+#     parameter loss has a say without taking over
+#   - room_mix, the gains, and the other ~10% least-reached tensors: the
+#     parameter loss dominates
+#   - the tension path (to_bow_tension, hyper_networks.*.to_tension, ratios
+#     ~4e8-2e9): reconstruction still wins by 100-1000x.  If tension
+#     recovery lags, tame those gradients rather than raising this further.
+# The ratios may well drift as training goes on.  Set by --param-weight.
+PARAM_WEIGHT = 1e7
 
 
 def synthetic_example_loss(model: 'InstrumentAutoencoder', example: dict) -> Tuple[torch.Tensor, torch.Tensor, dict]:
@@ -3302,6 +3365,113 @@ def synthetic_example_loss(model: 'InstrumentAutoencoder', example: dict) -> Tup
     return synth_recon_loss, param_loss, dict(
         synth_recon=synth_recon, synth_info_loss=synth_info_loss,
         est_cs=est_cs, est_tension_mod=est_tension_mod, est_damp_mod=est_damp_mod)
+
+
+# --- the optional adversarial loss ---
+
+# the training modes' weight on the adversarial (generator) loss, added to the
+# reconstruction loss; 0 disables it, and the discriminator isn't built.
+# Reconstructions are judged against their own targets: the real examples in
+# train/self_supervised, the synthetic ones in self_supervised_only.  Scale:
+# at init (untrained discriminator, 2 ** 17 samples), dense_loss's gradient
+# with respect to the reconstruction is ~1.7e6x the unweighted generator
+# loss's, so 1e4 to 1e5 is a place to start; the discriminator's gradients
+# grow as it learns.  Set by --adv-weight.
+ADV_WEIGHT = 0.
+ADV_LEARNING_RATE = 1e-4
+
+
+class Discriminator(nn.Module):
+    """
+    A small, MelGAN-style waveform discriminator: strided, grouped 1D
+    convolutions down to one logit per 64 samples, (batch, 1, n_samples) ->
+    (batch, 1, n_samples // 64).  Every convolution is left-padded only, so
+    each logit depends on no sample after its own frame.
+    """
+
+    def __init__(self, channels: int = 16, max_channels: int = 256):
+        super().__init__()
+
+        def conv(c_in: int, c_out: int, kernel: int, stride: int = 1, groups: int = 1) -> nn.Module:
+            return weight_norm(nn.Conv1d(c_in, c_out, kernel, stride=stride, groups=groups))
+
+        # (conv, its left padding)
+        layers = [(conv(1, channels, 15), 14)]
+        c = channels
+        for _ in range(3):
+            c_out = min(c * 4, max_channels)
+            layers.append((conv(c, c_out, 41, stride=4, groups=c // 4), 40 - 3))
+            c = c_out
+        layers.append((conv(c, c, 5), 4))
+        self.layers = nn.ModuleList([layer for layer, _ in layers])
+        self.pads = [pad for _, pad in layers]
+        self.out = conv(c, 1, 3)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer, pad in zip(self.layers, self.pads):
+            x = F.leaky_relu(layer(F.pad(x, (pad, 0))), 0.2)
+        return self.out(F.pad(x, (2, 0)))
+
+
+class Adversary:
+    """
+    A Discriminator and its own optimizer, trained alongside a model with
+    least-squares GAN losses.  Each training step:
+
+        loss = loss + adversary.generator_loss(recon)   # before backward
+        ...
+        adversary.discriminator_step(target, recon)     # after the model's step
+
+    The discriminator isn't in the model's optimizer, so the generator loss
+    only moves the model.
+    """
+
+    def __init__(self, weight: float):
+        self.weight = weight
+        self.disc = Discriminator().to(device)
+        self.optim = Adam(self.disc.parameters(), lr=ADV_LEARNING_RATE, betas=(0.5, 0.9))
+        self.last_disc_loss = math.nan
+
+    def _set_trainable(self, trainable: bool):
+        for p in self.disc.parameters():
+            p.requires_grad_(trainable)
+
+    def generator_loss(self, fake: torch.Tensor) -> torch.Tensor:
+        """
+        weight * how far the discriminator is from calling `fake` real:
+        (D(fake) - 1) ** 2, averaged over frames and summed over the batch,
+        as dense_loss is
+        """
+        self._set_trainable(False)
+        try:
+            d = self.disc(fake)
+        finally:
+            self._set_trainable(True)
+        return self.weight * ((d - 1) ** 2).mean(dim=(1, 2)).sum()
+
+    def discriminator_step(self, real: torch.Tensor, fake: torch.Tensor) -> float:
+        """one discriminator update; returns its loss, skipping non-finite steps"""
+        self.optim.zero_grad()
+        d_real = self.disc(real.detach())
+        d_fake = self.disc(fake.detach())
+        loss = ((d_real - 1) ** 2).mean() + (d_fake ** 2).mean()
+        loss.backward()
+        if all(p.grad is None or torch.isfinite(p.grad).all() for p in self.disc.parameters()):
+            self.optim.step()
+        self.last_disc_loss = loss.item()
+        return self.last_disc_loss
+
+    def state_dict(self) -> dict:
+        return dict(disc=_to_cpu(self.disc.state_dict()), optim=self.optim.state_dict())
+
+    def load_state_dict(self, state: dict):
+        self.disc.load_state_dict(state['disc'])
+        self.optim.load_state_dict(state['optim'])
+
+
+def make_adversary() -> Union[Adversary, None]:
+    """an Adversary, or None when ADV_WEIGHT is 0"""
+    return Adversary(ADV_WEIGHT) if ADV_WEIGHT > 0 else None
 
 
 # the oldest logged results are deleted to keep each collection under this
@@ -3397,7 +3567,8 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_
     )
 
     optim = Adam(analysis_model.parameters(), lr=LEARNING_RATE)
-    guard = TrainingGuard('train', analysis_model, optim, model_kwargs)
+    adversary = make_adversary()
+    guard = TrainingGuard('train', analysis_model, optim, model_kwargs, adversary)
     if resume:
         guard.resume(resume)
 
@@ -3414,13 +3585,22 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, n_to_
             rnd = analysis_model.random_forward(batch[:1], n_to_keep=randint(4, 8))
             random_audio(max_norm(rnd[0, ...]))
 
+        adv_loss = torch.zeros((), device=device)
+        if adversary is not None:
+            adv_loss = adversary.generator_loss(maybe_max_norm(recon))
+            loss = loss + adv_loss
+
         loss.backward()
 
-        if not guard(dict(batch=batch, recon=recon), dict(loss=loss, info=out['info_loss'])):
+        if not guard(dict(batch=batch, recon=recon), dict(loss=loss, info=out['info_loss'], adv=adv_loss)):
             continue
+
+        if adversary is not None:
+            adversary.discriminator_step(batch, maybe_max_norm(recon))
 
         print(
             guard.step, loss.item(), out['sparsity'].item(),
+            *(() if adversary is None else ('adv', adv_loss.item(), 'disc', adversary.last_disc_loss)),
             'info', out['info_loss'].item(),
             format_resonance_stats(out['resonance']),
             'real_norm', avg_norm(batch).item(),
@@ -3478,7 +3658,8 @@ def self_supervised(
     )
 
     optim = Adam(analysis_model.parameters(), lr=LEARNING_RATE)
-    guard = TrainingGuard('self_supervised', analysis_model, optim, model_kwargs)
+    adversary = make_adversary()
+    guard = TrainingGuard('self_supervised', analysis_model, optim, model_kwargs, adversary)
     if resume:
         guard.resume(resume)
 
@@ -3503,19 +3684,29 @@ def self_supervised(
         synth_recon_audio(max_norm(synth_recon[0, ...]))
         log_synthetic_control(synth_control_loggers, example, synth)
 
-        loss = real_loss + synth_recon_loss + param_loss
+        # the discriminator only judges the real half: real audio is the
+        # distribution worth matching
+        adv_loss = torch.zeros((), device=device)
+        if adversary is not None:
+            adv_loss = adversary.generator_loss(maybe_max_norm(recon))
+
+        loss = real_loss + synth_recon_loss + param_loss + adv_loss
 
         loss.backward()
 
         taken = guard(
             dict(batch=batch, recon=recon, synth_recon=synth_recon, **example),
-            dict(real=real_loss, synth_recon=synth_recon_loss, param=param_loss))
+            dict(real=real_loss, synth_recon=synth_recon_loss, param=param_loss, adv=adv_loss))
         if not taken:
             continue
+
+        if adversary is not None:
+            adversary.discriminator_step(batch, maybe_max_norm(recon))
 
         print(
             guard.step,
             'real', real_loss.item(),
+            *(() if adversary is None else ('adv', adv_loss.item(), 'disc', adversary.last_disc_loss)),
             'synth_recon', synth_recon_loss.item(),
             'param', param_loss.item(),
             'sparsity', real['sparsity'].item(),
@@ -3564,7 +3755,8 @@ def self_supervised_only(
     )
 
     optim = Adam(analysis_model.parameters(), lr=LEARNING_RATE)
-    guard = TrainingGuard('self_supervised_only', analysis_model, optim, model_kwargs)
+    adversary = make_adversary()
+    guard = TrainingGuard('self_supervised_only', analysis_model, optim, model_kwargs, adversary)
     if resume:
         guard.resume(resume)
 
@@ -3580,19 +3772,27 @@ def self_supervised_only(
         synth_recon_audio(max_norm(synth_recon[0, ...]))
         log_synthetic_control(synth_control_loggers, example, synth)
 
-        loss = synth_recon_loss + param_loss
+        adv_loss = torch.zeros((), device=device)
+        if adversary is not None:
+            adv_loss = adversary.generator_loss(maybe_max_norm(synth_recon))
+
+        loss = synth_recon_loss + param_loss + adv_loss
 
         loss.backward()
 
         taken = guard(
             dict(synth_recon=synth_recon, **example),
-            dict(synth_recon=synth_recon_loss, param=param_loss))
+            dict(synth_recon=synth_recon_loss, param=param_loss, adv=adv_loss))
         if not taken:
             continue
+
+        if adversary is not None:
+            adversary.discriminator_step(maybe_max_norm(synthetic_audio), maybe_max_norm(synth_recon))
 
         print(
             guard.step,
             'synth_recon', synth_recon_loss.item(),
+            *(() if adversary is None else ('adv', adv_loss.item(), 'disc', adversary.last_disc_loss)),
             'param', param_loss.item(),
             'synth_info', synth['synth_info_loss'].item(),
             'synth_norm', avg_norm(synthetic_audio).item(),
@@ -4362,16 +4562,21 @@ if __name__ == '__main__':
         help='overfit_direct only: the public S3 bucket each exported instrument is also uploaded to, '
              "for short `?uri=` share links (created if it doesn't exist); '' disables uploads")
     parser.add_argument(
-        '--loss', choices=['multiband', 'pointcloud', 'hybrid', 'texture', 'texture_stft'], default=LOSS,
+        '--loss', choices=['multiband', 'pointcloud', 'hybrid', 'texture', 'texture_stft', 'patch_stft'], default=LOSS,
         help="reconstruction loss, in every mode: 'multiband' spectrogram L1, the matching pursuit "
              "'pointcloud' loss (see LOSS and modules/mp_pointcloud_loss.py), 'hybrid', their "
              "weighted sum (see --pointcloud-weight), 'texture', McDermott et al.'s sound texture "
              "statistics alone, without the information loss (see modules/texture_loss.py), or "
-             "'texture_stft', spectrogram L1 plus the texture statistics (see --texture-weight)")
+             "'texture_stft', spectrogram L1 plus the texture statistics (see --texture-weight), or "
+             "'patch_stft', spectrogram L1 plus position-aligned, unit-norm mel patches (see --patch-weight)")
     parser.add_argument(
         '--texture-weight', type=float, default=TEXTURE_WEIGHT,
         help='--loss texture/texture_stft only: scale of the texture loss, relative to the spectrogram L1 '
              '(texture_stft), the sparsity penalty and, if self-supervised, the parameter loss')
+    parser.add_argument(
+        '--patch-weight', type=float, default=PATCH_WEIGHT,
+        help='--loss patch_stft only: scale of the mel patch loss (see modules/patch_loss.py), '
+             'relative to the spectrogram L1')
     parser.add_argument(
         '--mp-dict-path', default=None,
         help="--loss pointcloud/hybrid and --encoder mp only: .npz of dictionaries from "
@@ -4400,9 +4605,18 @@ if __name__ == '__main__':
         '--relation-k', type=int, default=RELATION_K,
         help="--relation-pairs local only: neighbors per event")
     parser.add_argument(
+        '--force-weight', type=float, default=FORCE_WEIGHT,
+        help='self_supervised/self_supervised_only: weight of the known vs. estimated forces within the '
+             'parameter loss, relative to the instrument terms (see FORCE_WEIGHT)')
+    parser.add_argument(
         '--param-weight', type=float, default=PARAM_WEIGHT,
         help='self_supervised/self_supervised_only: weight of the parameter-recovery loss, relative to '
              "the reconstruction loss, whose gradients are much larger (see PARAM_WEIGHT)")
+
+    parser.add_argument(
+        '--adv-weight', type=float, default=ADV_WEIGHT,
+        help='train/self_supervised/self_supervised_only: weight of an adversarial loss from a small '
+             'waveform discriminator, trained alongside the model; 0 (the default) disables it (see ADV_WEIGHT)')
 
     parser.add_argument(
         '--resume', default=None,
@@ -4421,6 +4635,7 @@ if __name__ == '__main__':
     MP_DICT_PATH = args.mp_dict_path
     POINTCLOUD_WEIGHT = args.pointcloud_weight
     TEXTURE_WEIGHT = args.texture_weight
+    PATCH_WEIGHT = args.patch_weight
     if LOSS == 'texture':
         # see LOSS
         INFORMATION_COEFF = 0
@@ -4429,6 +4644,8 @@ if __name__ == '__main__':
     RELATION_PAIRS = args.relation_pairs
     RELATION_K = args.relation_k
     PARAM_WEIGHT = args.param_weight
+    FORCE_WEIGHT = args.force_weight
+    ADV_WEIGHT = args.adv_weight
     ENCODER_ARCH = args.encoder
     USE_REVERB = not args.no_reverb
     INTEGRATOR = args.integrator

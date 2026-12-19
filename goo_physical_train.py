@@ -16,10 +16,12 @@ The high-frequency generator(s) are chosen with `--hf` (several are summed);
 any global weights they own (e.g. `energy`'s filter bank) are trained by the
 real-audio loss alongside the encoder.
 
-Rest positions aren't predicted: springs in `goo_physical.simulate` are
-linear in displacement and the spheres are centered on the rest positions, so
-positions have no effect; only which pairs are connected (and how stiffly)
-does. The encoder predicts a dense, symmetric stiffness matrix.
+The encoder predicts a dense, symmetric stiffness matrix, and per-node
+damping, both in log space. With `--springs linear`, that's all there is to
+the network's shape: positions have no effect, so they aren't predicted.
+With `--springs length` (see `goo_physical`), the encoder also predicts every
+node's rest position, and every spring's rest length, as a fraction of the
+distance it spans.
 """
 import argparse
 import itertools
@@ -31,14 +33,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from conjure import LmdbCollection, loggers, serve_conjure
+from conjure import SqliteCollection, loggers, serve_conjure
 from conjure.logger import encode_audio
 
-from claude_jax_physical import build_mel_filterbank, make_mel_fn
+from claude_jax_physical import build_mel_filterbank, damping_from_unit_interval, make_mel_fn
+from claude_jax_physical_spring_length import random_layout
 from goo_physical import (
-    FLAVORS, HF_GENERATORS, GooConfig, HFGenerator, Physics, add_wall_arguments, damping_from_unit_interval,
+    FLAVORS, HF_GENERATORS, GooConfig, HFGenerator, Physics, add_spring_arguments, add_wall_arguments,
     log_uniform_interval, make_geometries, make_hf_generator, render, sample_geometry,
-    sample_physics, stabilize,
+    sample_physics, spring_config, stabilize,
 )
 from hyper_rnn import AntiCausalBlock, batch_stream, flattened_multiband_spectrogram, max_norm, stft
 from jax_scale_attention import (
@@ -118,33 +121,63 @@ class GooAutoencoder(eqx.Module):
         """attention: if given, a `ScaleAwareEncoder` replaces the conv `Encoder`"""
         self.cfg, self.hf, self.n_impulses = cfg, hf, n_impulses
         n_global, n_force = self.n_physics_params + hf.n_params, cfg.n_nodes * cfg.dim
+        encoder_key, layout_key = jax.random.split(key)
         if attention is None:
-            self.encoder = Encoder(window, hop, channels, n_global, n_force, dilations, key)
+            encoder = Encoder(window, hop, channels, n_global, n_force, dilations, encoder_key)
         else:
-            self.encoder = ScaleAwareEncoder(window, hop, channels, n_global, n_force, attention, key)
+            encoder = ScaleAwareEncoder(window, hop, channels, n_global, n_force, attention, encoder_key)
+        if cfg.springs == 'length':
+            # positions start spread out, as the global head's bias: if they
+            # all began near zero, nodes would sit on top of one another, and
+            # springs would have no direction
+            start = self.n_linear_params
+            encoder = eqx.tree_at(
+                lambda e: e.global_head.layers[-1].bias, encoder,
+                replace_fn=lambda b: b.at[start:start + cfg.n_nodes * cfg.dim].set(
+                    random_layout(layout_key, cfg.n_nodes, cfg.dim)))
+        self.encoder = encoder
+
+    @property
+    def n_linear_params(self) -> int:
+        """stiffness pairs, mass, anchor, radius, mics, damping, gain"""
+        n, d = self.cfg.n_nodes, self.cfg.dim
+        return n * (n - 1) // 2 + n * 3 + n * d + n + 1
 
     @property
     def n_physics_params(self) -> int:
+        """`n_linear_params`, then, for 'length' springs, positions and rest
+        ratios"""
         n, d = self.cfg.n_nodes, self.cfg.dim
-        # stiffness pairs, mass, anchor, radius, mics, damping, gain
-        return n * (n - 1) // 2 + n + n + n + n * d + 2
+        extra = n * d + n * (n - 1) // 2 if self.cfg.springs == 'length' else 0
+        return self.n_linear_params + extra
 
     def unpack_physics(self, raw, force_frames) -> Physics:
         cfg = self.cfg
         n, d = cfg.n_nodes, cfg.dim
         n_pairs = n * (n - 1) // 2
-        sizes = [n_pairs, n, n, n, n * d, 1, 1]
-        stiff, mass, anchor, radius, mics, damping, gain = jnp.split(raw, np.cumsum(sizes)[:-1])
+        sizes = [n_pairs, n, n, n, n * d, n]
+        stiff, mass, anchor, radius, mics, damping, gain = jnp.split(
+            raw[:self.n_linear_params], np.cumsum(sizes))
+        extra = raw[self.n_linear_params:]  # empty, with 'linear' springs
+        positions, rest_ratio = extra[:n * d], extra[n * d:]
 
-        lo, hi = cfg.stiffness_range
-        stiffness = jnp.zeros((n, n)).at[jnp.triu_indices(n, k=1)].set(lo + jax.nn.sigmoid(stiff) * (hi - lo))
-        stiffness = stiffness + stiffness.T
+        def symmetric(x):
+            upper = jnp.zeros((n, n)).at[jnp.triu_indices(n, k=1)].set(x)
+            return upper + upper.T
+
+        stiffness = symmetric(log_uniform_interval(jax.nn.sigmoid(stiff), cfg.stiffness_range))
         lo, hi = cfg.mass_range
         mass = lo + jax.nn.sigmoid(mass) * (hi - lo)
         lo, hi = cfg.anchor_range
         anchor_k = lo + jax.nn.sigmoid(anchor) * (hi - lo)
         radius = log_uniform_interval(jax.nn.sigmoid(radius), cfg.radius_range)
-        damping = damping_from_unit_interval(jax.nn.sigmoid(damping[0]), cfg.damping_range)
+        damping = damping_from_unit_interval(jax.nn.sigmoid(damping), cfg.damping_range)
+        if cfg.springs == 'length':
+            positions = positions.reshape(n, d) * cfg.extent
+            lo, hi = cfg.rest_ratio_range
+            rest_ratio = symmetric(lo + jax.nn.sigmoid(rest_ratio) * (hi - lo))
+        else:
+            positions, rest_ratio = jnp.zeros((n, d)), jnp.ones((n, n))
 
         # sparse control: the `n_impulses` strongest (frame, node) force
         # vectors, each applied for one low-rate step at the start of its frame
@@ -156,7 +189,7 @@ class GooAutoencoder(eqx.Module):
         forces = jnp.zeros((cfg.n_steps, n, d)).at[jnp.arange(n_frames) * cfg.control_stride].set(f)
 
         physics = Physics(
-            positions=jnp.zeros((n, d)), stiffness=stiffness, mass=mass, anchor_k=anchor_k,
+            positions=positions, stiffness=stiffness, rest_ratio=rest_ratio, mass=mass, anchor_k=anchor_k,
             damping=damping, radius=radius, forces=forces, mics=jnp.tanh(mics.reshape(n, d)))
         return stabilize(physics), log_uniform_interval(jax.nn.sigmoid(gain[0]), (0.01, 100.0))
 
@@ -170,7 +203,7 @@ class GooAutoencoder(eqx.Module):
         cfg = self.cfg
         out = render(
             guess.physics, self.hf, guess.hf_params, key, cfg.block, fixed,
-            cfg.restitution, cfg.wall, cfg.knee, cfg.wall_grad_clip)
+            cfg.restitution, cfg.wall, cfg.knee, cfg.wall_grad_clip, cfg.springs)
         return out._replace(audio=out.audio * guess.gain, lf=out.lf * guess.gain, hf=out.hf * guess.gain)
 
 
@@ -203,6 +236,7 @@ def parse_args(argv=None):
     parser.add_argument('--dim', type=int, default=3)
     parser.add_argument('--block', type=int, default=8, help='physics runs at samplerate / block')
     add_wall_arguments(parser)
+    add_spring_arguments(parser)
     parser.add_argument('--hf', nargs='+', choices=HF_GENERATORS, default=['collision'],
                         help='high-frequency generator(s); several are summed')
     parser.add_argument('--n-modes', type=int, default=8, help="'collision': damped oscillators per node")
@@ -227,7 +261,9 @@ def parse_args(argv=None):
     # optimization / logging
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--seed', type=int, default=0)
-    parser.add_argument('--collection', type=str, default='goo_physical')
+    parser.add_argument('--collection', type=str, default='goo_physical.sqlite')
+    parser.add_argument('--collection-size-limit-mb', type=float, default=2048,
+                        help='the oldest audio is deleted past this size; <= 0 for no limit')
     parser.add_argument('--port', type=int, default=9996)
     args = parser.parse_args(argv)
 
@@ -245,7 +281,7 @@ def build(args):
         n_nodes=geometries.n_nodes, dim=args.dim, n_samples=args.n_samples, block=args.block,
         sample_rate=args.samplerate, restitution=args.restitution,
         wall=args.wall, knee=args.wall_knee, wall_grad_clip=args.wall_grad_clip, max_impulses=args.max_impulses,
-        control_stride=args.hop // args.block)
+        control_stride=args.hop // args.block, **spring_config(args))
 
     model_key, hf_key = jax.random.split(jax.random.key(args.seed))
     hf = make_hf_generator(args.hf, cfg, hf_key, n_modes=args.n_modes, n_filters=args.n_filters)
@@ -306,16 +342,19 @@ def main():
         model = eqx.apply_updates(model, updates)
         return model, opt_state, loss, aux
 
-    collection = LmdbCollection(path=args.collection)
-    names = ['orig', 'recon', 'recon-lf', 'recon-hf']
+    size_limit_mb = args.collection_size_limit_mb if args.collection_size_limit_mb > 0 else None
+    collection = SqliteCollection(path=args.collection, size_limit_mb=size_limit_mb)
+    # conjure looks up a logger's audio by name prefix, so no name may be a
+    # prefix of another (as 'recon' was of 'recon-lf')
+    names = ['orig', 'recon-mix', 'recon-lf', 'recon-hf']
     if args.synthetic_coeff > 0:
-        names += ['synthetic', 'synthetic-recon']
+        names += ['synthetic-target', 'synthetic-recon']
     audio_loggers = dict(zip(names, loggers(
         names, 'audio/wav', lambda x: encode_audio(x, samplerate=args.samplerate), collection)))
-    serve_conjure(list(audio_loggers.values()), port=args.port, n_workers=1, web_components_version='0.0.101')
+    serve_conjure(list(audio_loggers.values()), port=args.port, n_workers=1, web_components_version='0.0.102')
 
     print(f'jax backend: {jax.default_backend()}, devices: {jax.devices()}')
-    print(f'physics at {cfg.sample_rate / cfg.block:.0f} Hz, {cfg.n_nodes} nodes, hf={args.hf} '
+    print(f'physics at {cfg.sample_rate / cfg.block:.0f} Hz, {cfg.n_nodes} nodes, {cfg.springs} springs, hf={args.hf} '
           f'({model.n_physics_params} physics + {model.hf.n_params} hf params/example, '
           f'control every {cfg.control_stride} steps)')
 
@@ -326,13 +365,13 @@ def main():
 
         recon = aux['recon']
         audio_loggers['orig'](max_norm(np.asarray(batch[0])))
-        audio_loggers['recon'](max_norm(np.asarray(recon.audio[0])))
+        audio_loggers['recon-mix'](max_norm(np.asarray(recon.audio[0])))
         audio_loggers['recon-lf'](max_norm(np.asarray(recon.lf[0])))
         audio_loggers['recon-hf'](max_norm(np.asarray(recon.hf[0])))
 
         line = f'{i} loss {float(loss):.4f}  real {float(aux["real"]):.4f}  collisions {float(aux["collisions"]):.0f}'
         if args.synthetic_coeff > 0:
-            audio_loggers['synthetic'](max_norm(np.asarray(aux['synthetic'][0])))
+            audio_loggers['synthetic-target'](max_norm(np.asarray(aux['synthetic'][0])))
             audio_loggers['synthetic-recon'](max_norm(np.asarray(aux['synthetic_recon'][0])))
             line += f'  synthetic {float(aux["synthetic_loss"]):.4f}'
         print(line)

@@ -6,7 +6,17 @@ as in `goo.py`, and each node is confined to a sphere around its rest
 position, as in `claude_jax_physical.py`: by default by a smooth squash
 (`wall='soft'`), or, with `wall='hard'`, by clamping a node that leaves its
 sphere back onto the surface and reflecting the outward part of its velocity
-(with restitution < 1). That's the source of nonlinearity.
+(with restitution < 1). That's one source of nonlinearity.
+
+The springs can be linear (`springs='linear'`), as in
+`claude_jax_physical.py`, where node positions and spring lengths have no
+effect, or (`springs='length'`) pull along the line between their nodes, with
+rest lengths shorter than the distances they span, as in
+`claude_jax_physical_spring_length.py`. Then positions matter, tension sets
+pitch, and loud notes glide down in pitch as they decay. Those springs are a
+second source of nonlinearity, and since the simulation runs at a reduced
+rate, any harmonics they create above its Nyquist frequency alias. A larger
+`extent` keeps them more linear.
 
 Output is the sum of two parts:
 
@@ -32,9 +42,12 @@ import jax.numpy as jnp
 import numpy as np
 
 from claude_jax_physical import (
-    WALLS, Geometry, build_mel_filterbank, clip_cotangent, damping_from_unit_interval, log_uniform_interval,
-    make_mel_fn, plate_geometry, random_geometry, soft_wall, string_geometry,
+    WALLS, Geometry, build_mel_filterbank, clip_cotangent, log_uniform_interval, make_mel_fn, plate_geometry,
+    random_geometry, sample_node_damping, sample_stiffness, soft_wall, string_geometry,
 )
+from claude_jax_physical_spring_length import make_spring_force
+
+SPRINGS = ('linear', 'length')
 
 
 # ---------------------------------------------------------------------------
@@ -49,15 +62,26 @@ class GooConfig(NamedTuple):
     restitution: float = 0.5        # 'hard' wall only
     wall: str = 'soft'              # see `simulate`
     knee: float = 8.0               # 'soft' wall only
-    wall_grad_clip: float = 0.01    # 'hard' wall only
+    wall_grad_clip: float = 0.01    # 'hard' wall, or 'length' springs
+    springs: str = 'linear'         # see `simulate`
+    # 'length' springs only: nodes are laid out in [-extent, extent], and each
+    # spring's unstretched length is this fraction of the distance it spans
+    # (one fraction per synthetic instrument). See
+    # claude_jax_physical_spring_length.PhysicsConfig.
+    extent: float = 10.0
+    rest_ratio_range: Tuple[float, float] = (0.3, 0.98)
     # the ranges below are used both to sample synthetic instruments and to
     # bound the encoder's predictions. Same reasoning as
     # claude_jax_physical.PhysicsConfig; units are per *low-rate* step, so
-    # pitches scale down with `block`.
+    # pitches scale down with `block`. Stiffness and damping are both
+    # sampled and predicted in log space.
     stiffness_range: Tuple[float, float] = (0.001, 0.15)
     mass_range: Tuple[float, float] = (1.0, 5.0)
     anchor_range: Tuple[float, float] = (0.0, 0.05)
     damping_range: Tuple[float, float] = (0.99, 0.9995)
+    # spread of synthetic damping between one instrument's nodes, as a
+    # fraction of damping_range's (log) width; see sample_node_damping
+    damping_spread: float = 0.1
     radius_range: Tuple[float, float] = (0.02, 2.0)
     force_scale: float = 1.0
     # synthetic instruments only
@@ -80,11 +104,13 @@ class GooConfig(NamedTuple):
 # low-rate physics
 
 class Physics(NamedTuple):
-    positions: jnp.ndarray    # (N, D) rest positions
+    positions: jnp.ndarray    # (N, D) rest positions ('length' springs only)
     stiffness: jnp.ndarray    # (N, N) symmetric, zero diagonal
+    rest_ratio: jnp.ndarray   # (N, N) 'length' springs only: unstretched
+                              # length / distance spanned at rest
     mass: jnp.ndarray         # (N,)
     anchor_k: jnp.ndarray     # (N,)
-    damping: jnp.ndarray      # () in (0, 1)
+    damping: jnp.ndarray      # (N,) in (0, 1)
     radius: jnp.ndarray       # (N,) confining sphere radius per node
     forces: jnp.ndarray       # (T_lo, N, D) external control force
     mics: jnp.ndarray         # (N, D) displacement -> lf audio
@@ -104,21 +130,30 @@ def simulate(
         restitution: float = 0.5,
         wall: str = 'soft',
         knee: float = 8.0,
-        grad_clip: float = 0.01) -> SimOutput:
+        grad_clip: float = 0.01,
+        springs: str = 'linear') -> SimOutput:
     """`claude_jax_physical.simulate` (see it for the wall options), but with
     D-dim forces, and returning per-node state and collision events instead
     of a mixed-down signal.
+
+    springs: 'linear', or 'length' (see the module docstring, and
+        `claude_jax_physical_spring_length.make_spring_force`), which also
+        turns `grad_clip` on with either wall, since the springs alone can
+        make the motion chaotic.
 
     A soft wall's contact is spread over several steps rather than being an
     instantaneous event, so its `impulse` is whatever velocity the squash
     removed at each step (tiny well inside the sphere), at the end of it."""
     if wall not in WALLS:
         raise ValueError(f'unknown wall {wall}')
+    if springs not in SPRINGS:
+        raise ValueError(f'unknown springs {springs}')
 
     n_nodes, dim = physics.positions.shape
     rest = physics.positions
     resting = rest[:, None, :] - rest[None, :, :]
     mass = physics.mass[:, None]
+    damping = physics.damping[:, None]
     radius = physics.radius[:, None]
     if fixed_mask is None:
         fixed_mask = jnp.zeros((n_nodes,), dtype=bool)
@@ -129,15 +164,25 @@ def simulate(
         # sit at exactly zero displacement and would otherwise NaN the grad)
         return jnp.sqrt(jnp.sum(a ** 2, axis=-1, keepdims=True) + 1e-12)
 
+    if springs == 'linear':
+        def spring_force(x):
+            current = x[:, None, :] - x[None, :, :]
+            return -jnp.einsum('ij,ijd->id', physics.stiffness, current - resting)
+    else:
+        length_force = make_spring_force(physics)
+
+        def spring_force(x):
+            return length_force(x - rest)
+
+    clip = grad_clip > 0 and (wall == 'hard' or springs == 'length')
+
     def step(carry, force_t):
-        if wall == 'hard' and grad_clip > 0:
+        if clip:
             carry = clip_cotangent(carry, grad_clip)
         x, v = carry
-        current = x[:, None, :] - x[None, :, :]
-        spring_force = -jnp.einsum('ij,ijd->id', physics.stiffness, current - resting)
         anchor_force = -physics.anchor_k[:, None] * (x - rest)
-        acc = (spring_force + anchor_force + force_t) / mass
-        v = (v + acc) * physics.damping * free
+        acc = (spring_force(x) + anchor_force + force_t) / mass
+        v = (v + acc) * damping * free
 
         prev_dist = norm(x - rest)
         x = x + v
@@ -472,8 +517,9 @@ def render(
         restitution: float = 0.5,
         wall: str = 'soft',
         knee: float = 8.0,
-        grad_clip: float = 0.01) -> Render:
-    sim = simulate(physics, fixed_mask, restitution, wall, knee, grad_clip)
+        grad_clip: float = 0.01,
+        springs: str = 'linear') -> Render:
+    sim = simulate(physics, fixed_mask, restitution, wall, knee, grad_clip, springs)
     lf = fft_upsample(jnp.einsum('tnd,nd->t', sim.displacement, physics.mics), block)
     h = hf(hf_params, sim, key)
     n_collisions = jnp.sum(sim.hit)
@@ -513,16 +559,18 @@ def sample_geometry(key, cfg: GooConfig, geometries: Geometries, flavors: Sequen
 
 
 def sample_physics(key, cfg: GooConfig, geometry: Geometry) -> Physics:
-    ks = jax.random.split(key, 10)
+    ks = jax.random.split(key, 11)
     n, d = cfg.n_nodes, cfg.dim
 
-    stiffness = jax.random.uniform(ks[0], (n, n), minval=cfg.stiffness_range[0], maxval=cfg.stiffness_range[1])
-    stiffness = jnp.where(geometry.adjacency, stiffness, 0.0)
-    stiffness = (stiffness + stiffness.T) * 0.5
+    stiffness = sample_stiffness(ks[0], geometry.adjacency, cfg)
+    # one tautness per instrument: averaged over many springs, independent
+    # ones would all sound about equally taut
+    rest_ratio = jnp.full((n, n), jax.random.uniform(ks[10], (), minval=cfg.rest_ratio_range[0],
+                                                     maxval=cfg.rest_ratio_range[1]))
 
     mass = jax.random.uniform(ks[1], (n,), minval=cfg.mass_range[0], maxval=cfg.mass_range[1])
     anchor_k = jax.random.uniform(ks[2], (n,), minval=cfg.anchor_range[0], maxval=cfg.anchor_range[1])
-    damping = damping_from_unit_interval(jax.random.uniform(ks[3], ()), cfg.damping_range)
+    damping = sample_node_damping(ks[3], cfg)
     # one radius scale per instrument (so some are rattly everywhere and some
     # barely collide), with a little per-node spread
     radius = log_uniform_interval(jax.random.uniform(ks[4], ()), cfg.radius_range) \
@@ -537,7 +585,8 @@ def sample_physics(key, cfg: GooConfig, geometry: Geometry) -> Physics:
 
     mics = jax.random.uniform(ks[9], (n, d), minval=-1.0, maxval=1.0)
 
-    return stabilize(Physics(geometry.positions, stiffness, mass, anchor_k, damping, radius, forces, mics))
+    return stabilize(Physics(
+        geometry.positions * cfg.extent, stiffness, rest_ratio, mass, anchor_k, damping, radius, forces, mics))
 
 
 def stabilize(physics: Physics, limit: float = 3.5) -> Physics:
@@ -546,6 +595,8 @@ def stabilize(physics: Physics, limit: float = 3.5) -> Physics:
     stiffest mode's omega^2 = lambda_max(M^-1 (L + A)) stays under 4. By
     Gershgorin, lambda_max <= max_i (2 * sum_j k_ij + anchor_i) / m_i, so if
     that bound exceeds `limit`, scale the springs down until it doesn't.
+    It holds for 'length' springs too: stretched past its rest length, a
+    spring is at most as stiff, in any direction, as its linear equivalent.
     Matters for dense, predicted graphs (16 nodes * 15 springs * 0.15 can
     exceed it); sparse sampled ones are rarely touched.
     """
@@ -561,9 +612,31 @@ def add_wall_arguments(parser: argparse.ArgumentParser):
     parser.add_argument('--wall-knee', type=float, default=8.0,
                         help="--wall soft only: how abruptly the squash sets in; lower also affects quieter motion")
     parser.add_argument('--wall-grad-clip', type=float, default=0.01,
-                        help="--wall hard only: clip the state's gradient to this norm at every step of the "
-                             'backward pass; <= 0 disables it')
+                        help="--wall hard or --springs length only: clip the state's gradient to this norm at "
+                             'every step of the backward pass; <= 0 disables it')
     parser.add_argument('--restitution', type=float, default=0.5, help='--wall hard only')
+
+
+def add_spring_arguments(parser: argparse.ArgumentParser):
+    parser.add_argument('--springs', choices=SPRINGS, default='linear',
+                        help="'linear': positions and spring lengths have no effect.  'length': springs pull along "
+                             'their length, under tension, so geometry matters and loud notes glide down in pitch')
+    parser.add_argument('--extent', type=float, default=10.0,
+                        help='--springs length only: nodes are laid out in [-extent, extent].  Smaller is more '
+                             'nonlinear (and, at the reduced simulation rate, more aliased)')
+    parser.add_argument('--rest-ratio-range', type=float, nargs=2, default=[0.3, 0.98], metavar=('LO', 'HI'),
+                        help="--springs length only: each spring's unstretched length, as a fraction of the "
+                             'distance it spans at rest.  Lower is tauter: higher pitched and more linear')
+
+
+def spring_config(args) -> dict:
+    """GooConfig fields from `add_spring_arguments`' arguments"""
+    if args.springs == 'length' and args.dim < 2:
+        raise ValueError('--springs length needs --dim of at least 2')
+    lo, hi = args.rest_ratio_range
+    if not 0 < lo < hi <= 1:
+        raise ValueError('--rest-ratio-range must satisfy 0 < LO < HI <= 1')
+    return dict(springs=args.springs, extent=args.extent, rest_ratio_range=(lo, hi))
 
 
 def max_norm(x: np.ndarray) -> np.ndarray:
@@ -583,6 +656,7 @@ def main():
     parser.add_argument('--n-samples', type=int, default=2 ** 16)
     parser.add_argument('--sample-rate', type=int, default=22050)
     add_wall_arguments(parser)
+    add_spring_arguments(parser)
     parser.add_argument('--n-examples', type=int, default=4)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--out-dir', type=str, default='goo_physical_out')
@@ -593,13 +667,13 @@ def main():
     cfg = GooConfig(
         n_nodes=geometries.n_nodes, dim=args.dim, n_samples=args.n_samples, block=args.block,
         sample_rate=args.sample_rate, restitution=args.restitution,
-        wall=args.wall, knee=args.wall_knee, wall_grad_clip=args.wall_grad_clip)
+        wall=args.wall, knee=args.wall_knee, wall_grad_clip=args.wall_grad_clip, **spring_config(args))
     key = jax.random.key(args.seed)
     key, hf_key = jax.random.split(key)
     hf = make_hf_generator(args.hf, cfg, hf_key)
 
     print(f'simulating at {cfg.sample_rate / cfg.block:.0f} Hz ({cfg.n_steps} steps), '
-          f'{cfg.n_nodes} nodes, flavors={args.flavors}, hf={args.hf} ({hf.n_params} params/example)')
+          f'{cfg.n_nodes} nodes, {cfg.springs} springs, flavors={args.flavors}, hf={args.hf} ({hf.n_params} params/example)')
 
     @eqx.filter_jit
     def random_instrument(hf, key):
@@ -612,7 +686,8 @@ def main():
     @eqx.filter_jit
     def run(hf, physics, hf_params, fixed, key):
         return render(
-            physics, hf, hf_params, key, cfg.block, fixed, cfg.restitution, cfg.wall, cfg.knee, cfg.wall_grad_clip)
+            physics, hf, hf_params, key, cfg.block, fixed, cfg.restitution, cfg.wall, cfg.knee, cfg.wall_grad_clip,
+            cfg.springs)
 
     os.makedirs(args.out_dir, exist_ok=True)
     for i in range(args.n_examples):

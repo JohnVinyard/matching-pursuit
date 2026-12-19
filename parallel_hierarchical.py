@@ -136,14 +136,18 @@ MOD_N_TO_KEEP = 16
 # range each one's force is drawn from
 SYNTHETIC_N_EVENTS = (16, 32)
 SYNTHETIC_EVENT_AMPLITUDE = (0.1, 1.0)
-# weight on event_loss, relative to the rest of the parameter loss
-EVENT_WEIGHT = 1.
+# weight on event_loss, relative to the rest of the parameter loss (the
+# instrument).  Unweighted, its gradient into the shared encoder was ~1/45 of
+# every instrument term's together (at init, measured on synthetic examples);
+# this puts them on about an equal footing, as parallel.FORCE_WEIGHT does for
+# parallel.py's forces
+EVENT_WEIGHT = 45.
 # weight on the whole parameter loss, relative to the reconstruction loss.
 # Don't judge it by the losses' values (at init, ~600 for the parameter loss
 # and ~1 for the blur loss): the reconstruction's gradients, through the
 # oscillators, are far larger, ~1e3x the parameter loss's in the encoder with
 # the blur loss, and ~1e7x with parallel.py's summed multiband loss
-PARAM_WEIGHT = 1.
+PARAM_WEIGHT = 1e6
 
 # the reconstruction loss: 'blur' (this script's, see the module docstring)
 # or one of parallel.py's ('multiband', 'pointcloud', 'hybrid',
@@ -152,7 +156,7 @@ LOSS = 'blur'
 # weight on parallel.information_loss.  Not parallel.INFORMATION_COEFF, which
 # is sized for its summed spectrogram loss (~1e4): the blur loss is relative,
 # as the information loss is, so here ~1 is already a comparable weight
-INFORMATION_COEFF = 0
+INFORMATION_COEFF = 1
 # blur loss: which axes the levels blur ('both', 'time', 'freq', 'none'),
 # and whether each blurred level is rescaled to the unblurred total
 BLUR = 'both'
