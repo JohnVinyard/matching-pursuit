@@ -5,7 +5,7 @@ import os
 import time
 import struct
 from builtins import enumerate
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dataclass_fields
 from typing import Iterable, Tuple, Callable, List, Union
 from urllib.parse import urlunparse, quote
 
@@ -44,6 +44,7 @@ from util.weight_init import make_initializer
 from modules.mp_pointcloud_loss import MPPointCloudLoss, MultibandMatchingPursuit
 from modules.texture_loss import TextureLoss
 from modules.patch_loss import PatchLoss
+from modules.psychoacoustic_loss import PsychoacousticLoss
 from sample_rate_dho import impulse_excitation, linear_recurrence, noise_excitation, sawtooth_excitation
 
 Solution = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
@@ -54,7 +55,7 @@ WEB_COMPONENTS_VERSION = '0.0.102'
 MASS_COEFF = 1
 BASE_RESONANCE = 0.02
 FORWARD_FORCE = False
-CHANNELS = 128
+CHANNELS = 256
 
 LEARNING_RATE = 1e-4
 
@@ -2494,17 +2495,36 @@ spiking = SpikingModel(64, 64, 64, 64, 64).to(device)
 #                   them.  Compares local shape regardless of level, so quiet
 #                   detail counts about as much as loud; dense_loss supplies
 #                   level.
+#   'psycho_stft' -- dense_loss + PSYCHO_WEIGHT * the psychoacoustic loss
+#                   (modules/psychoacoustic_loss.py, after Zhen et al.):
+#                   errors count by how audible they are over the target's
+#                   masking threshold, plus the worst noise to mask ratio in
+#                   each frame.  dense_loss stands in for the paper's
+#                   waveform and mel losses.
+#   'patch_texture_stft' -- dense_loss + the mel patch loss + the sound
+#                   texture loss, each exactly as in patch_stft and
+#                   texture_stft (so scaled by PATCH_WEIGHT and
+#                   TEXTURE_WEIGHT), with no further scaling.
+#   'patch_texture_psycho_stft' -- patch_texture_stft + the psychoacoustic
+#                   loss, exactly as in psycho_stft (so scaled by
+#                   PSYCHO_WEIGHT), with no further scaling.
 LOSS = 'multiband'
 # the texture loss is ~50 for noise at the target's level, where dense_loss is
 # ~5e4, so this puts it on the scale SPARSITY_LOSS_COEFF was chosen for.  Set
 # by --texture-weight.
-TEXTURE_WEIGHT = 1000.
+TEXTURE_WEIGHT = 1e5
 # the patch loss is ~1 for noise at the target's level (0 for a perfect
 # match, ~0.16 for the target shifted by ~0.23 s, ~0.02 for it at half
 # level: log1p isn't scale-invariant), where dense_loss is ~3e4
 # per example, so this puts them on an equal footing for noise.  Set by
 # --patch-weight.
-PATCH_WEIGHT = 3e4
+PATCH_WEIGHT = 1e5
+# chosen by gradient, not value: with this weight and PsychoacousticLoss's
+# default term weights, its priority term's gradient w.r.t. the audio is ~0.3 to
+# 0.7 times dense_loss's on music, and its NMR term's is negligible for noise
+# at the target's level, and up to ~2 times dense_loss's near the target.
+# Set by --psycho-weight.
+PSYCHO_WEIGHT = 1e3
 MP_DICT_PATH = None
 POINTCLOUD_WEIGHT = 1.
 # the point cloud loss's pairwise "relationship" (texture) term, added
@@ -2557,6 +2577,17 @@ def patch_loss() -> PatchLoss:
     return _PATCH_LOSS
 
 
+# built lazily, like _TEXTURE_LOSS
+_PSYCHO_LOSS = None
+
+
+def psycho_loss() -> PsychoacousticLoss:
+    global _PSYCHO_LOSS
+    if _PSYCHO_LOSS is None:
+        _PSYCHO_LOSS = PsychoacousticLoss(samplerate=22050).to(device)
+    return _PSYCHO_LOSS
+
+
 def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """a: the target, b: the reconstruction, each (batch, 1, n_samples)"""
 
@@ -2583,13 +2614,34 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         # as for texture_stft, keep the balance the same for any batch size
         return dense_loss(a, b) + PATCH_WEIGHT * a.shape[0] * loss
 
+    if LOSS == 'patch_texture_stft':
+        patch, _ = patch_loss()(a, b)
+        texture, _ = texture_loss()(a, b)
+        return dense_loss(a, b) \
+            + PATCH_WEIGHT * a.shape[0] * patch \
+            + TEXTURE_WEIGHT * a.shape[0] * texture
+
+    if LOSS == 'patch_texture_psycho_stft':
+        patch, _ = patch_loss()(a, b)
+        texture, _ = texture_loss()(a, b)
+        psycho, _ = psycho_loss()(a, b)
+        return dense_loss(a, b) \
+            + PATCH_WEIGHT * a.shape[0] * patch \
+            + TEXTURE_WEIGHT * a.shape[0] * texture \
+            + PSYCHO_WEIGHT * a.shape[0] * psycho
+
+    if LOSS == 'psycho_stft':
+        loss, _ = psycho_loss()(a, b)
+        # as for texture_stft, keep the balance the same for any batch size
+        return dense_loss(a, b) + PSYCHO_WEIGHT * a.shape[0] * loss
+
     return dense_loss(a, b)
 
 
 def dense_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """a: the target, b: the reconstruction, each (batch, 1, n_samples)"""
 
-    # base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.001
+    base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.001
     base_loss = 0
 
     # a = flattened_multiband_spectrogram(
@@ -2646,8 +2698,9 @@ def information_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 # The self-supervised modes' synthetic instruments are drawn from these fixed
-# ranges and nothing else: never from a model's (or any learned instrument's)
-# parameters or init, so they don't move as training does.  Each covers
+# ranges, never from a model's (or any learned instrument's) parameters or
+# init, so they don't move as training does -- unless --guide-fraction asks
+# for some to be guided by real audio instead (see GUIDE_FRACTION).  Each covers
 # what's physically/audibly reasonable, rather than the neighborhood of one
 # typical instrument.  Tension uses the (also fixed) TENSION_EXPONENT_RANGE:
 # ~27 Hz to ~8.5 kHz with n_samples = 2 ** 17.
@@ -2683,6 +2736,87 @@ SYNTHETIC_EXCITATION_LOGIT_RANGE = (-5., 5.)
 SYNTHETIC_ROOM_EXPONENT = 8
 # the (dry, wet) weights, before normalize_synthetic
 SYNTHETIC_WET_DRY_RANGE = (-1., 1.)
+
+# --- optional: real instruments as guideposts for the synthetic ones ---
+#
+# The fraction of synthetic instruments (chosen independently per example)
+# whose known parameters come not from the fixed ranges above, but from the
+# model's own estimate for a real clip, detached and jittered (see
+# guided_synthetic_params).  Those examples sit near the instruments real
+# audio calls for, as the model currently hears it, so unlike the fixed
+# ranges they move as training does.  The rest still cover everything.  The
+# forces and tension/damping mods stay random_synthetic_control_signals'.
+# 0 disables it, and no real audio is read for it.  Set by --guide-fraction.
+GUIDE_FRACTION = 0.
+# Every guided value is scaled by 10 ** (GUIDE_JITTER * N(0, 1)),
+# independently, so signs and zeros are kept.  The exceptions: damping, whose
+# distance from 1 is scaled instead; the excitation mix, whose logits are
+# shifted by the same amount; and the filters, kept as they are, since
+# jittering the upsampled taps would undo compute_filters' low-pass
+# guarantee.  0.1 is ~+/-26%, or ~+/-2 semitones of pitch via tension.  Set by
+# --guide-jitter.
+GUIDE_JITTER = 0.1
+
+
+def _log_jitter(x: torch.Tensor) -> torch.Tensor:
+    """x, each element scaled by 10 ** (GUIDE_JITTER * N(0, 1))"""
+    return x * 10 ** (GUIDE_JITTER * torch.randn_like(x))
+
+
+def guided_synthetic_params(
+        model: 'InstrumentAutoencoder', guide_audio: torch.Tensor, batch_size: int
+) -> Tuple[List[InstrumentDefinitionTensors], torch.Tensor, torch.Tensor]:
+    """
+    known (per-layer params, rooms, wet_dry) for batch_size synthetic
+    instruments, each the model's estimate for a random clip of guide_audio,
+    (batch, 1, n_samples), jittered (see GUIDE_JITTER).  Without gradients:
+    these are targets, like any other known values.
+    """
+    with torch.no_grad():
+        _, _, _, est_params, est_rooms, est_wet_dry = model.estimate_params(guide_audio)
+
+        idx = torch.randint(0, guide_audio.shape[0], (batch_size,), device=guide_audio.device)
+
+        # one excitation per instrument, shared by every layer, as estimated
+        mix = est_params[0].excitation_mix[idx]
+        excitation_mix = resolve_excitation_mix(torch.softmax(
+            torch.log(mix + 1e-8) + GUIDE_JITTER * math.log(10) * torch.randn_like(mix), dim=-1))
+        bow_tension = _log_jitter(est_params[0].bow_tension[idx])
+
+        # compute_damping's range
+        base = model.hyper_params.base_resonance
+        lo, hi = base, 1 - (1 - base) * MIN_DAMPING_LOSS
+
+        params = [
+            InstrumentDefinitionTensors(
+                mass=_log_jitter(p.mass[idx]),
+                tension=_log_jitter(p.tension[idx]),
+                filters=p.filters[idx],
+                filters_mix=_log_jitter(p.filters_mix[idx]),
+                force_router=_log_jitter(p.force_router[idx]),
+                tension_router=_log_jitter(p.tension_router[idx]),
+                damping=(1 - _log_jitter(1 - p.damping[idx])).clamp(lo, hi),
+                gains=_log_jitter(p.gains[idx]),
+                output_gain=_log_jitter(p.output_gain[idx]),
+                excitation_mix=excitation_mix,
+                bow_tension=bow_tension)
+            for p in est_params
+        ]
+        return params, _log_jitter(est_rooms[idx]), _log_jitter(est_wet_dry[idx])
+
+
+def _choose(mask: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """per batch item, a where mask (batch,) is set, otherwise b"""
+    return torch.where(mask.view(-1, *([1] * (a.dim() - 1))), a, b)
+
+
+def _choose_params(
+        mask: torch.Tensor, a: InstrumentDefinitionTensors,
+        b: InstrumentDefinitionTensors) -> InstrumentDefinitionTensors:
+    """_choose, field by field"""
+    return InstrumentDefinitionTensors(**{
+        f.name: _choose(mask, getattr(a, f.name), getattr(b, f.name))
+        for f in dataclass_fields(InstrumentDefinitionTensors)})
 
 
 def random_synthetic_excitation(batch_size: int, device) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -3283,15 +3417,23 @@ def real_example_loss(model: 'InstrumentAutoencoder', batch: torch.Tensor) -> Tu
 
 
 def make_synthetic_example(
-        model: 'InstrumentAutoencoder', batch_size: int, device, known_cs: torch.Tensor = None) -> dict:
+        model: 'InstrumentAutoencoder', batch_size: int, device, known_cs: torch.Tensor = None,
+        guide_audio: torch.Tensor = None) -> dict:
     """
     known params/control signals -> known (peak-normalized) audio, for
     self_supervised and self_supervised_only.  Every known value is drawn
     from a fixed distribution (see SYNTHETIC_*_RANGE); `model` only supplies
-    shapes, constants and the (fixed, recorded) impulse responses.
+    shapes, constants and the (fixed, recorded) impulse responses -- except,
+    when guide_audio is given, for the instruments GUIDE_FRACTION picks, which
+    are `model`'s jittered estimates for it (see guided_synthetic_params).
 
     known_cs: the forces to use, (batch, nodes, n_frames) or (batch, nodes,
     n_samples), instead of random_synthetic_control_signals' raster
+
+    guide_audio: real clips, (batch, 1, n_samples), of any batch size.
+    Ignored when GUIDE_FRACTION is 0.
+
+    The returned `guided` is (batch,) bool: which instruments were guided.
     """
     hyper = model.hyper_params
     n_nodes = model.n_nodes
@@ -3310,6 +3452,17 @@ def make_synthetic_example(
     known_rooms = torch.rand(batch_size, model.verb.n_rooms, device=device) ** SYNTHETIC_ROOM_EXPONENT
     known_wet_dry = torch.empty(batch_size, 2, device=device).uniform_(*SYNTHETIC_WET_DRY_RANGE)
 
+    guided = torch.zeros(batch_size, dtype=torch.bool, device=device)
+    if guide_audio is not None and GUIDE_FRACTION > 0:
+        guided = torch.rand(batch_size, device=device) < GUIDE_FRACTION
+        # skip the encoder pass when nothing was picked
+        if guided.any():
+            guide_params, guide_rooms, guide_wet_dry = guided_synthetic_params(
+                model, guide_audio, batch_size)
+            known_params = [_choose_params(guided, g, k) for g, k in zip(guide_params, known_params)]
+            known_rooms = _choose(guided, guide_rooms, known_rooms)
+            known_wet_dry = _choose(guided, guide_wet_dry, known_wet_dry)
+
     synthetic_audio = synthesize_known_signal(
         hyper=hyper,
         cs=known_cs, tension_mod=known_tension_mod, damp_mod=known_damp_mod,
@@ -3319,7 +3472,8 @@ def make_synthetic_example(
     return dict(
         synthetic_audio=synthetic_audio,
         known_cs=known_cs, known_tension_mod=known_tension_mod, known_damp_mod=known_damp_mod,
-        known_params=known_params, known_rooms=known_rooms, known_wet_dry=known_wet_dry)
+        known_params=known_params, known_rooms=known_rooms, known_wet_dry=known_wet_dry,
+        guided=guided)
 
 
 # the self-supervised modes' weight on the parameter-recovery loss
@@ -3675,7 +3829,8 @@ def self_supervised(
         control_logger(control_image(real['control_signal'][:1].detach()))
 
         # --- synthetic example: known params/control signals -> known audio ---
-        example = make_synthetic_example(analysis_model, batch.shape[0], batch.device)
+        # with --guide-fraction, some instruments are guided by this same real batch
+        example = make_synthetic_example(analysis_model, batch.shape[0], batch.device, guide_audio=batch)
         synthetic_audio = example['synthetic_audio']
         synth_audio(synthetic_audio[0, ...])
 
@@ -3709,6 +3864,7 @@ def self_supervised(
             *(() if adversary is None else ('adv', adv_loss.item(), 'disc', adversary.last_disc_loss)),
             'synth_recon', synth_recon_loss.item(),
             'param', param_loss.item(),
+            *(() if GUIDE_FRACTION == 0 else ('guided', int(example['guided'].sum()))),
             'sparsity', real['sparsity'].item(),
             'real_info', real['info_loss'].item(),
             format_resonance_stats(real['resonance']),
@@ -3729,6 +3885,9 @@ def self_supervised_only(
     synthetic only. Useful in isolation, to check whether the model can
     recover known parameters at all before mixing that signal in with
     real-example reconstruction.
+
+    With --guide-fraction (see GUIDE_FRACTION), real audio is read after
+    all, but only to guide synthetic instruments: it's never reconstructed.
     """
     model_kwargs = make_model_kwargs(n_samples, n_nodes, n_layers, n_to_keep)
     analysis_model = InstrumentAutoencoder(**model_kwargs).to(device)
@@ -3760,10 +3919,23 @@ def self_supervised_only(
     if resume:
         guard.resume(resume)
 
+    # real clips, only to guide synthetic instruments (see GUIDE_FRACTION)
+    guide_stream = None
+    if GUIDE_FRACTION > 0:
+        guide_stream = iter(AudioIterator(
+            batch_size=batch_size,
+            n_samples=n_samples,
+            samplerate=22050,
+            normalize=True))
+
     while True:
         optim.zero_grad()
 
-        example = make_synthetic_example(analysis_model, batch_size, device)
+        guide_audio = None
+        if guide_stream is not None:
+            guide_audio = next(guide_stream).view(-1, 1, n_samples).to(device)
+
+        example = make_synthetic_example(analysis_model, batch_size, device, guide_audio=guide_audio)
         synthetic_audio = example['synthetic_audio']
         synth_audio(synthetic_audio[0, ...])
 
@@ -3794,6 +3966,7 @@ def self_supervised_only(
             'synth_recon', synth_recon_loss.item(),
             *(() if adversary is None else ('adv', adv_loss.item(), 'disc', adversary.last_disc_loss)),
             'param', param_loss.item(),
+            *(() if GUIDE_FRACTION == 0 else ('guided', int(example['guided'].sum()))),
             'synth_info', synth['synth_info_loss'].item(),
             'synth_norm', avg_norm(synthetic_audio).item(),
             'synth_recon_norm', avg_norm(synth_recon).item(),
@@ -4562,20 +4735,29 @@ if __name__ == '__main__':
         help='overfit_direct only: the public S3 bucket each exported instrument is also uploaded to, '
              "for short `?uri=` share links (created if it doesn't exist); '' disables uploads")
     parser.add_argument(
-        '--loss', choices=['multiband', 'pointcloud', 'hybrid', 'texture', 'texture_stft', 'patch_stft'], default=LOSS,
+        '--loss', choices=['multiband', 'pointcloud', 'hybrid', 'texture', 'texture_stft', 'patch_stft', 'psycho_stft', 'patch_texture_stft',
+                            'patch_texture_psycho_stft'], default=LOSS,
         help="reconstruction loss, in every mode: 'multiband' spectrogram L1, the matching pursuit "
              "'pointcloud' loss (see LOSS and modules/mp_pointcloud_loss.py), 'hybrid', their "
              "weighted sum (see --pointcloud-weight), 'texture', McDermott et al.'s sound texture "
              "statistics alone, without the information loss (see modules/texture_loss.py), or "
              "'texture_stft', spectrogram L1 plus the texture statistics (see --texture-weight), or "
-             "'patch_stft', spectrogram L1 plus position-aligned, unit-norm mel patches (see --patch-weight)")
+             "'patch_stft', spectrogram L1 plus position-aligned, unit-norm mel patches (see --patch-weight), or "
+             "'psycho_stft', spectrogram L1 plus errors weighted by their audibility (see --psycho-weight), or "
+             "'patch_texture_stft', the sum of spectrogram L1, the mel patches and the texture statistics "
+             "(see --patch-weight and --texture-weight), or 'patch_texture_psycho_stft', that plus the "
+             "psychoacoustic loss (see --psycho-weight)")
     parser.add_argument(
         '--texture-weight', type=float, default=TEXTURE_WEIGHT,
-        help='--loss texture/texture_stft only: scale of the texture loss, relative to the spectrogram L1 '
-             '(texture_stft), the sparsity penalty and, if self-supervised, the parameter loss')
+        help='--loss texture and any *texture*_stft only: scale of the texture loss, relative to the '
+             'spectrogram L1 (all but texture), the sparsity penalty and, if self-supervised, the parameter loss')
     parser.add_argument(
         '--patch-weight', type=float, default=PATCH_WEIGHT,
-        help='--loss patch_stft only: scale of the mel patch loss (see modules/patch_loss.py), '
+        help='--loss patch_stft and any patch_*_stft only: scale of the mel patch loss (see modules/patch_loss.py), '
+             'relative to the spectrogram L1')
+    parser.add_argument(
+        '--psycho-weight', type=float, default=PSYCHO_WEIGHT,
+        help='--loss psycho_stft/patch_texture_psycho_stft only: scale of the psychoacoustic loss (see modules/psychoacoustic_loss.py), '
              'relative to the spectrogram L1')
     parser.add_argument(
         '--mp-dict-path', default=None,
@@ -4614,6 +4796,15 @@ if __name__ == '__main__':
              "the reconstruction loss, whose gradients are much larger (see PARAM_WEIGHT)")
 
     parser.add_argument(
+        '--guide-fraction', type=float, default=GUIDE_FRACTION,
+        help="self_supervised/self_supervised_only: the fraction of synthetic instruments whose known "
+             "parameters are the model's own (detached, jittered) estimates for real clips, rather than "
+             "the fixed SYNTHETIC_*_RANGEs; 0 (the default) disables it (see GUIDE_FRACTION)")
+    parser.add_argument(
+        '--guide-jitter', type=float, default=GUIDE_JITTER,
+        help='--guide-fraction only: std of the log10 jitter applied to each guided value (see GUIDE_JITTER)')
+
+    parser.add_argument(
         '--adv-weight', type=float, default=ADV_WEIGHT,
         help='train/self_supervised/self_supervised_only: weight of an adversarial loss from a small '
              'waveform discriminator, trained alongside the model; 0 (the default) disables it (see ADV_WEIGHT)')
@@ -4636,6 +4827,7 @@ if __name__ == '__main__':
     POINTCLOUD_WEIGHT = args.pointcloud_weight
     TEXTURE_WEIGHT = args.texture_weight
     PATCH_WEIGHT = args.patch_weight
+    PSYCHO_WEIGHT = args.psycho_weight
     if LOSS == 'texture':
         # see LOSS
         INFORMATION_COEFF = 0
@@ -4646,6 +4838,10 @@ if __name__ == '__main__':
     PARAM_WEIGHT = args.param_weight
     FORCE_WEIGHT = args.force_weight
     ADV_WEIGHT = args.adv_weight
+    if not 0 <= args.guide_fraction <= 1:
+        parser.error('--guide-fraction must be in [0, 1]')
+    GUIDE_FRACTION = args.guide_fraction
+    GUIDE_JITTER = args.guide_jitter
     ENCODER_ARCH = args.encoder
     USE_REVERB = not args.no_reverb
     INTEGRATOR = args.integrator
