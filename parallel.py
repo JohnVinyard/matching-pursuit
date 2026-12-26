@@ -180,7 +180,7 @@ DO_NORM = False
 # sparse
 SPARSIFY = False
 SOFT_SPARSE = False
-SPARSITY_LOSS_COEFF = 1000
+SPARSITY_LOSS_COEFF = 10
 N_TO_KEEP = 128
 
 # soft sparsity (SPARSIFY = False only).  SPARSITY_PENALTY picks the penalty
@@ -1758,7 +1758,7 @@ def execute_parallel_layer(
 
 
 def l0_norm(x: torch.Tensor):
-    mask = (x > 0).float()
+    mask = (x > np.random.random() * 1e-4).float()
 
     forward = mask
     backward = x
@@ -2495,6 +2495,8 @@ spiking = SpikingModel(64, 64, 64, 64, 64).to(device)
 #                   them.  Compares local shape regardless of level, so quiet
 #                   detail counts about as much as loud; dense_loss supplies
 #                   level.
+#   'psycho'     -- PSYCHO_WEIGHT * the psychoacoustic loss (see psycho_stft)
+#                   alone.  Like texture, sets INFORMATION_COEFF to 0.
 #   'psycho_stft' -- dense_loss + PSYCHO_WEIGHT * the psychoacoustic loss
 #                   (modules/psychoacoustic_loss.py, after Zhen et al.):
 #                   errors count by how audible they are over the target's
@@ -2508,6 +2510,11 @@ spiking = SpikingModel(64, 64, 64, 64, 64).to(device)
 #   'patch_texture_psycho_stft' -- patch_texture_stft + the psychoacoustic
 #                   loss, exactly as in psycho_stft (so scaled by
 #                   PSYCHO_WEIGHT), with no further scaling.
+#   'high-pass'  -- dense_loss, but on what's left of each spectrogram band
+#                   after subtracting a decaying mean of its past (see
+#                   high_pass_loss), so onsets and changes count, and
+#                   sustained sound hardly does.  Used alone: like texture,
+#                   sets INFORMATION_COEFF to 0.
 LOSS = 'multiband'
 # the texture loss is ~50 for noise at the target's level, where dense_loss is
 # ~5e4, so this puts it on the scale SPARSITY_LOSS_COEFF was chosen for.  Set
@@ -2525,6 +2532,12 @@ PATCH_WEIGHT = 1e5
 # at the target's level, and up to ~2 times dense_loss's near the target.
 # Set by --psycho-weight.
 PSYCHO_WEIGHT = 1e3
+# the time constant, in seconds, of --loss high-pass's running mean: after a
+# band jumps to a new, steady level, its residual falls to 1/e in this long.
+# Shorter: only the sharpest changes count; longer: closer to dense_loss.
+# The STFT's window is ~0.09 s, so much shorter than that has little left to
+# tell apart.  Set by --high-pass-decay.
+HIGH_PASS_DECAY = 0.1
 MP_DICT_PATH = None
 POINTCLOUD_WEIGHT = 1.
 # the point cloud loss's pairwise "relationship" (texture) term, added
@@ -2630,6 +2643,14 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
             + TEXTURE_WEIGHT * a.shape[0] * texture \
             + PSYCHO_WEIGHT * a.shape[0] * psycho
 
+    if LOSS == 'high-pass':
+        return high_pass_loss(a, b)
+
+    if LOSS == 'psycho':
+        loss, _ = psycho_loss()(a, b)
+        # the same term as psycho_stft's
+        return PSYCHO_WEIGHT * a.shape[0] * loss
+
     if LOSS == 'psycho_stft':
         loss, _ = psycho_loss()(a, b)
         # as for texture_stft, keep the balance the same for any batch size
@@ -2641,7 +2662,7 @@ def loss_func(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def dense_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """a: the target, b: the reconstruction, each (batch, 1, n_samples)"""
 
-    base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.001
+    # base_loss = spiking.compute_multiband_loss(a, b, hard=True) * 0.01
     base_loss = 0
 
     # a = flattened_multiband_spectrogram(
@@ -2654,6 +2675,37 @@ def dense_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
     base_loss = base_loss + torch.abs(a - b).sum()
     return base_loss
+
+
+def subtract_running_mean(spec: torch.Tensor, decay: float) -> torch.Tensor:
+    """
+    (..., frames, bins) -> the same shape: each frame minus an exponentially
+    decaying mean of the frames strictly before it, per bin.  decay is the
+    mean's time constant, in frames.  The mean starts from silence, so sound
+    in the first frame counts as an onset.  Causal: no frame depends on later
+    ones.
+    """
+    n = spec.shape[-2]
+    k = math.exp(-1 / decay)
+    t = torch.arange(n, device=spec.device)
+    lag = t[:, None] - t[None, :]
+    # (frames, frames): how much each frame's mean draws on each earlier frame
+    weights = torch.where(lag > 0, (1 - k) * k ** (lag.clamp(min=1) - 1).to(spec.dtype), 0.)
+    return spec - weights @ spec
+
+
+def high_pass_loss(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """
+    a: the target, b: the reconstruction, each (batch, 1, n_samples).
+    dense_loss between their spectrograms' residuals (see
+    subtract_running_mean).  The residuals are signed, so a sound stopping
+    counts too, not only its onset.
+    """
+    step = 256
+    decay = HIGH_PASS_DECAY * 22050 / step
+    a = subtract_running_mean(stft(a, 2048, step, pad=False), decay)
+    b = subtract_running_mean(stft(b, 2048, step, pad=False), decay)
+    return torch.abs(a - b).sum()
 
 
 def entropy_deficit(spec: torch.Tensor) -> torch.Tensor:
@@ -3493,7 +3545,7 @@ def make_synthetic_example(
 #     ~4e8-2e9): reconstruction still wins by 100-1000x.  If tension
 #     recovery lags, tame those gradients rather than raising this further.
 # The ratios may well drift as training goes on.  Set by --param-weight.
-PARAM_WEIGHT = 1e7
+PARAM_WEIGHT = 1e5
 
 
 def synthetic_example_loss(model: 'InstrumentAutoencoder', example: dict) -> Tuple[torch.Tensor, torch.Tensor, dict]:
@@ -4735,18 +4787,22 @@ if __name__ == '__main__':
         help='overfit_direct only: the public S3 bucket each exported instrument is also uploaded to, '
              "for short `?uri=` share links (created if it doesn't exist); '' disables uploads")
     parser.add_argument(
-        '--loss', choices=['multiband', 'pointcloud', 'hybrid', 'texture', 'texture_stft', 'patch_stft', 'psycho_stft', 'patch_texture_stft',
-                            'patch_texture_psycho_stft'], default=LOSS,
+        '--loss', choices=['multiband', 'pointcloud', 'hybrid', 'texture', 'texture_stft', 'patch_stft', 'psycho', 'psycho_stft',
+                            'patch_texture_stft',
+                            'patch_texture_psycho_stft', 'high-pass'], default=LOSS,
         help="reconstruction loss, in every mode: 'multiband' spectrogram L1, the matching pursuit "
              "'pointcloud' loss (see LOSS and modules/mp_pointcloud_loss.py), 'hybrid', their "
              "weighted sum (see --pointcloud-weight), 'texture', McDermott et al.'s sound texture "
              "statistics alone, without the information loss (see modules/texture_loss.py), or "
              "'texture_stft', spectrogram L1 plus the texture statistics (see --texture-weight), or "
              "'patch_stft', spectrogram L1 plus position-aligned, unit-norm mel patches (see --patch-weight), or "
-             "'psycho_stft', spectrogram L1 plus errors weighted by their audibility (see --psycho-weight), or "
+             "'psycho', the psychoacoustic loss alone, without the information loss (see "
+             "modules/psychoacoustic_loss.py), or 'psycho_stft', spectrogram L1 plus errors weighted by their audibility (see --psycho-weight), or "
              "'patch_texture_stft', the sum of spectrogram L1, the mel patches and the texture statistics "
              "(see --patch-weight and --texture-weight), or 'patch_texture_psycho_stft', that plus the "
-             "psychoacoustic loss (see --psycho-weight)")
+             "psychoacoustic loss (see --psycho-weight), or 'high-pass', spectrogram L1 after subtracting a "
+             "decaying mean of each band's past, to emphasize onsets and changes, without the information "
+             "loss (see --high-pass-decay)")
     parser.add_argument(
         '--texture-weight', type=float, default=TEXTURE_WEIGHT,
         help='--loss texture and any *texture*_stft only: scale of the texture loss, relative to the '
@@ -4757,8 +4813,12 @@ if __name__ == '__main__':
              'relative to the spectrogram L1')
     parser.add_argument(
         '--psycho-weight', type=float, default=PSYCHO_WEIGHT,
-        help='--loss psycho_stft/patch_texture_psycho_stft only: scale of the psychoacoustic loss (see modules/psychoacoustic_loss.py), '
+        help='--loss psycho and any *psycho_stft only: scale of the psychoacoustic loss (see modules/psychoacoustic_loss.py), '
              'relative to the spectrogram L1')
+    parser.add_argument(
+        '--high-pass-decay', type=float, default=HIGH_PASS_DECAY,
+        help="--loss high-pass only: time constant, in seconds, of the mean subtracted from each band "
+             '(see HIGH_PASS_DECAY)')
     parser.add_argument(
         '--mp-dict-path', default=None,
         help="--loss pointcloud/hybrid and --encoder mp only: .npz of dictionaries from "
@@ -4828,7 +4888,10 @@ if __name__ == '__main__':
     TEXTURE_WEIGHT = args.texture_weight
     PATCH_WEIGHT = args.patch_weight
     PSYCHO_WEIGHT = args.psycho_weight
-    if LOSS == 'texture':
+    if args.high_pass_decay <= 0:
+        parser.error('--high-pass-decay must be positive')
+    HIGH_PASS_DECAY = args.high_pass_decay
+    if LOSS in ('texture', 'psycho', 'high-pass'):
         # see LOSS
         INFORMATION_COEFF = 0
     LEVEL_WEIGHT = args.level_weight

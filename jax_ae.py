@@ -2691,7 +2691,7 @@ def build_parser(training: bool = True) -> argparse.ArgumentParser:
     parser.add_argument('--wide-patch', type=patch_size, default=(64, 32),
                         help="'patches' only: FRAMES,BINS of the long-duration, narrow-frequency patches "
                              "(default 64,32: ~0.74s x ~340Hz)")
-    parser.add_argument('--information-coeff', type=float, default=1.,
+    parser.add_argument('--information-coeff', type=float, default=0.,
                         help='weight of the information-removal loss (each step pushing the residual '
                              'spectrogram toward flat, uniform noise, regardless of scale), alongside '
                              'the energy-removal loss; 0 for energy only')
