@@ -1,11 +1,10 @@
 // Full-screen, mobile-optimized touch control surface.
 //
-// Renders the same five control "rows" ar-mode.js does (energy, damping x2
-// layers, tension-mod x2 layers) as a 2D donut-wedge diagram -- three
-// sections arranged around a circle (energy, damping, tension-mod), each
-// separated by a visible gap, with damping and tension-mod further split
-// into an inner (layer 1) and outer (layer 2) ring. Bigger, thumb-friendly
-// targets than the stacked planes in the normal 2D UI, meant for mobile.
+// Renders the same three control planes as the normal 2D UI (energy, damping,
+// tension-mod) as a 2D donut-wedge diagram -- three sections arranged around
+// a circle, each separated by a visible gap. As in the normal UI, damping and
+// tension-mod each drive both layers at once. Bigger, thumb-friendly targets
+// than the stacked planes, meant for mobile.
 //
 // Unlike ar-mode.js's circle, which exactly tiles 360 degrees (a tracked
 // fingertip has to land *somewhere*), this view deliberately leaves a gap
@@ -39,19 +38,18 @@ const SECTIONS = {
   tensionMod: { centerDeg: 150, label: 'Bend/Tension Mod' },
 };
 
-// Inner ring = layer 1, outer ring = layer 2, for the two dual-zone types;
-// energy (no layer pair) spans the same combined radial range as one ring,
-// normalized so 0 = circle center, 1 = ellipse edge.
-const INNER_RING = [0.32, 0.6];
-const OUTER_RING = [0.62, 0.9];
-const ENERGY_RING = [0.32, 0.9];
+// Every section spans the same radial range, normalized so 0 = circle center,
+// 1 = ellipse edge.
+const RING = [0.32, 0.9];
+
+// Damping and tension-mod drive both layers, so they show as many nodes as
+// the larger one (as their planes in main.js do).
+const maxNodes = (s) => Math.max(s.n1, s.n2);
 
 const ROW_DEFS = [
-  { plane: 'tensionModPlane', zone: 'top', count: (s) => s.n1, section: 'tensionMod', ring: INNER_RING, colorVar: '--tension-field', markVar: '--tension-mark' },
-  { plane: 'tensionModPlane', zone: 'bottom', count: (s) => s.n2, section: 'tensionMod', ring: OUTER_RING, colorVar: '--tension-field', markVar: '--tension-mark' },
-  { plane: 'dampingPlane', zone: 'top', count: (s) => s.n1, section: 'damping', ring: INNER_RING, colorVar: '--damp-field', markVar: '--damp-mark' },
-  { plane: 'dampingPlane', zone: 'bottom', count: (s) => s.n2, section: 'damping', ring: OUTER_RING, colorVar: '--damp-field', markVar: '--damp-mark' },
-  { plane: 'energyPlane', zone: null, count: (s) => s.n1, section: 'energy', ring: ENERGY_RING, colorVar: '--energy-field', markVar: '--energy-mark' },
+  { plane: 'tensionModPlane', count: maxNodes, section: 'tensionMod', colorVar: '--tension-field', markVar: '--tension-mark' },
+  { plane: 'dampingPlane', count: maxNodes, section: 'damping', colorVar: '--damp-field', markVar: '--damp-mark' },
+  { plane: 'energyPlane', count: (s) => s.n1, section: 'energy', colorVar: '--energy-field', markVar: '--energy-mark' },
 ];
 
 // Same tent-kernel math as main.js's tentWeights/nodePositions (duplicated
@@ -94,10 +92,8 @@ function sectionAt(angleRad) {
 }
 
 function rowAt(sectionId, rNorm) {
-  for (const def of ROW_DEFS) {
-    if (def.section === sectionId && rNorm >= def.ring[0] && rNorm <= def.ring[1]) return def;
-  }
-  return null;
+  if (rNorm < RING[0] || rNorm > RING[1]) return null;
+  return ROW_DEFS.find((def) => def.section === sectionId) ?? null;
 }
 
 // Position along a row's own arc, 0 at its clockwise-most edge (matching
@@ -192,7 +188,7 @@ export async function startFullscreen(overlayEl) {
     }
     const prev = bindings.get(e.pointerId);
     if (prev && prev.def !== hit.def) clearBinding(e.pointerId);
-    getPlane(hit.def.plane).setPointer(e.pointerId, hit.normX, hit.def.zone ?? undefined);
+    getPlane(hit.def.plane).setPointer(e.pointerId, hit.normX);
     bindings.set(e.pointerId, hit);
   }
 
@@ -258,7 +254,7 @@ export async function startFullscreen(overlayEl) {
       const pad = (t1 - t0) * NODE_GAP_FRAC;
       const wedgeA0 = a0 + (a1 - a0) * (t0 + pad);
       const wedgeA1 = a0 + (a1 - a0) * (t1 - pad);
-      drawWedgePath(wedgeA0, wedgeA1, def.ring[0], def.ring[1]);
+      drawWedgePath(wedgeA0, wedgeA1, RING[0], RING[1]);
       ctx.globalAlpha = 1;
       ctx.fillStyle = color;
       ctx.fill();
@@ -272,12 +268,10 @@ export async function startFullscreen(overlayEl) {
     ctx.globalAlpha = 1;
   }
 
-  // Section names just outside the diagram, and ring names (layer 1/2) in
-  // the dead zone between damping and tension-mod, so no label ever sits on
-  // a touch target.
+  // Section names just outside the diagram, so no label ever sits on a touch
+  // target.
   function drawLabels() {
-    const edge = OUTER_RING[1];
-    const midRadius = (ring) => (ring[0] + ring[1]) / 2;
+    const edge = RING[1];
     ctx.fillStyle = colorOf('--soft');
     ctx.textAlign = 'center';
     ctx.font = '600 13px Archivo, system-ui, sans-serif';
@@ -286,11 +280,6 @@ export async function startFullscreen(overlayEl) {
     ctx.textBaseline = 'top';
     ctx.fillText(SECTIONS.tensionMod.label.toUpperCase(), cx - rx / 2, cy + edge * ry + 10);
     ctx.fillText(SECTIONS.damping.label.toUpperCase(), cx + rx / 2, cy + edge * ry + 10);
-
-    ctx.font = '600 11px Archivo, system-ui, sans-serif';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('L1', cx, cy + midRadius(INNER_RING) * ry);
-    ctx.fillText('L2', cx, cy + midRadius(OUTER_RING) * ry);
   }
 
   let rafHandle = null;

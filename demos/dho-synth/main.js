@@ -1572,9 +1572,8 @@ function wireLibrary() {
 // multiple simultaneous touches (independent pointerIds) can target several
 // nodes at once. Three planes exist, grouped by control *type* rather than
 // mirroring the network's per-layer structure: energy (into layer 1), and
-// one dual-zone plane each for damping and tension-mod, each zoned by layer
-// (layer 1 on top, layer 2 on the bottom) -- see buildPlanes() below for how
-// they're wired up and ordered on the page.
+// one plane each for damping and tension-mod, which drive both layers at once
+// -- see buildPlanes() below for how they're wired up and ordered on the page.
 const STRIKE_PEAK = 1.6;
 
 function nodePositions(n) {
@@ -1585,8 +1584,7 @@ function nodePositions(n) {
 
 // The "tent kernel": one active point at normalized x contributes a weight to
 // every node, falling off linearly to zero at the node's neighbors. Shared by
-// createPlane and createDualZonePlane (each sums this over all their active
-// points), and by strikeAt.
+// createPlane (which sums this over all its active points) and strikeAt.
 function tentWeights(x, n) {
   const positions = nodePositions(n);
   const halfWidth = 1 / n;
@@ -1598,13 +1596,16 @@ function tentWeights(x, n) {
   return weights;
 }
 
+// `getNodeCount` sets how many markers the plane shows. `sendMessage` gets the
+// weights for that many nodes, plus a `weightsFor(n)` that lays the same
+// pointers over any other node count, for planes driving layers whose sizes
+// may differ.
 function createPlane(elementId, getNodeCount, sendMessage, onCrossing) {
   const el = document.getElementById(elementId);
   const pointers = new Map(); // id -> normalized x in [0, 1]
   const lastCell = new Map(); // id -> nearest node index, for onCrossing
 
-  function computeWeights() {
-    const n = getNodeCount();
+  function computeWeights(n = getNodeCount()) {
     const weights = new Array(n).fill(0);
     for (const x of pointers.values()) {
       const tent = tentWeights(x, n);
@@ -1615,7 +1616,7 @@ function createPlane(elementId, getNodeCount, sendMessage, onCrossing) {
 
   function send() {
     const weights = computeWeights();
-    if (workletNode) sendMessage(weights);
+    if (workletNode) sendMessage(weights, computeWeights);
     updateMarkerRow(`#${elementId} .node-marker`, weights);
   }
 
@@ -1689,102 +1690,6 @@ function createPlane(elementId, getNodeCount, sendMessage, onCrossing) {
   };
 }
 
-// Same tent-kernel X-axis targeting as createPlane, but splits the plane
-// into two independent zones (top/bottom, like the original control plane
-// before it was split into single-purpose strips). Grouped by control
-// *type* rather than by layer: one plane per type (damping, tension-mod),
-// its top zone targeting layer 1's nodes and its bottom zone layer 2's --
-// so, unlike the very first version of this split, the two zones can have
-// different node counts and send to different targets. A pointer's zone is
-// fixed at wherever its gesture started, even if it later drags across the
-// divider.
-function createDualZonePlane(elementId, getTopNodeCount, sendTop, getBottomNodeCount, sendBottom) {
-  const el = document.getElementById(elementId);
-  const pointers = new Map(); // id -> { zone: 'top' | 'bottom', x }
-
-  function computeZoneWeights(zone) {
-    const n = zone === 'top' ? getTopNodeCount() : getBottomNodeCount();
-    const weights = new Array(n).fill(0);
-    for (const p of pointers.values()) {
-      if (p.zone !== zone) continue;
-      const tent = tentWeights(p.x, n);
-      for (let j = 0; j < n; j++) weights[j] += tent[j];
-    }
-    return weights;
-  }
-
-  function send() {
-    const topWeights = computeZoneWeights('top');
-    const bottomWeights = computeZoneWeights('bottom');
-    if (workletNode) {
-      sendTop(topWeights);
-      sendBottom(bottomWeights);
-    }
-    updateMarkerRow(`#${elementId} .node-marker.top`, topWeights);
-    updateMarkerRow(`#${elementId} .node-marker.bottom`, bottomWeights);
-  }
-
-  // The single entry point for "a point is active at normalized x within
-  // `zone`" -- real PointerEvents (zone fixed at gesture start, see below)
-  // and AR hand-tracking (zone re-evaluated every frame from 3D row
-  // position) both funnel through here. `zone` is optional so a pointermove-
-  // style update (position changed, zone unchanged) can omit it.
-  function setPointer(id, x, zone) {
-    const existing = pointers.get(id);
-    pointers.set(id, { zone: zone ?? existing?.zone ?? 'top', x });
-    send();
-  }
-
-  function clearPointer(id) {
-    pointers.delete(id);
-    send();
-  }
-
-  function normalizedX(e, rect) {
-    return Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-  }
-  function zoneFor(e, rect) {
-    const relY = (e.clientY - rect.top) / rect.height;
-    return relY < 0.5 ? 'top' : 'bottom';
-  }
-
-  el.addEventListener('pointerdown', (e) => {
-    e.preventDefault();
-    const rect = el.getBoundingClientRect();
-    el.setPointerCapture(e.pointerId);
-    el.classList.add('active');
-    setPointer(e.pointerId, normalizedX(e, rect), zoneFor(e, rect));
-  });
-  el.addEventListener('pointermove', (e) => {
-    if (!pointers.has(e.pointerId)) return;
-    // zone omitted -- stays fixed at whatever pointerdown set it to
-    setPointer(e.pointerId, normalizedX(e, el.getBoundingClientRect()));
-  });
-  const release = (e) => {
-    clearPointer(e.pointerId);
-    if (pointers.size === 0) el.classList.remove('active');
-  };
-  el.addEventListener('pointerup', release);
-  el.addEventListener('pointercancel', release);
-
-  return {
-    setPointer,
-    clearPointer,
-    clearPointers: () => pointers.clear(),
-    rebuildMarkers() {
-      el.querySelectorAll('.node-marker').forEach((m) => m.remove());
-      for (const [zone, getNodeCount] of [['top', getTopNodeCount], ['bottom', getBottomNodeCount]]) {
-        for (const pos of nodePositions(getNodeCount())) {
-          const marker = document.createElement('div');
-          marker.className = `node-marker ${zone}`;
-          marker.style.left = `${pos * 100}%`;
-          el.appendChild(marker);
-        }
-      }
-    },
-  };
-}
-
 let planes = [];
 
 function buildPlanes() {
@@ -1804,20 +1709,19 @@ function buildPlanes() {
       if (strikes) sendStrike(weights);
     },
   );
-  const dampingPlane = createDualZonePlane(
-    'dampingPlane',
-    () => state.n1,
-    (weights) => workletNode.port.postMessage({ type: 'dampen', layer: 1, weights }),
-    () => state.n2,
-    (weights) => workletNode.port.postMessage({ type: 'dampen', layer: 2, weights }),
+  // Damping and tension-mod are per-layer in the model, but each plane drives
+  // both layers from the same gesture. Layer sizes can differ, so each layer
+  // gets weights computed for its own node count.
+  const createBothLayersPlane = (elementId, type) => createPlane(
+    elementId,
+    () => Math.max(state.n1, state.n2),
+    (_weights, weightsFor) => {
+      workletNode.port.postMessage({ type, layer: 1, weights: weightsFor(state.n1) });
+      workletNode.port.postMessage({ type, layer: 2, weights: weightsFor(state.n2) });
+    },
   );
-  const tensionModPlane = createDualZonePlane(
-    'tensionModPlane',
-    () => state.n1,
-    (weights) => workletNode.port.postMessage({ type: 'tensionmod', layer: 1, weights }),
-    () => state.n2,
-    (weights) => workletNode.port.postMessage({ type: 'tensionmod', layer: 2, weights }),
-  );
+  const dampingPlane = createBothLayersPlane('dampingPlane', 'dampen');
+  const tensionModPlane = createBothLayersPlane('tensionModPlane', 'tensionmod');
   planes = [energyPlane, dampingPlane, tensionModPlane];
   for (const plane of planes) plane.rebuildMarkers();
 

@@ -39,6 +39,7 @@ from torch.nn.utils.weight_norm import weight_norm
 from argparse import ArgumentParser
 
 from matplotlib import pyplot as plt
+from scipy.optimize import linear_sum_assignment
 
 from util.weight_init import make_initializer
 from modules.mp_pointcloud_loss import MPPointCloudLoss, MultibandMatchingPursuit
@@ -93,10 +94,9 @@ APPLY_DAMP_AND_TENSION_MOD = True
 
 # InstrumentAutoencoder's self.tension/self.damp heads (ControlSignalCreator
 # instances) produce raw, unscaled (post-relu, hard-sparsified) activations
-# with no inherent bound -- unlike LayerController.materialize_tension_mod/
+# with no inherent bound.  LayerController.materialize_tension_mod/
 # materialize_damping_mod and random_synthetic_control_signals's known
-# tension_mod/damp_mod, which both already scale down to 0.001 before use.
-# Applying that same, already-established scale here means: (1) the
+# tension_mod/damp_mod use these same scales, which means: (1) the
 # estimated tension_mod/damp_mod self_supervised/self_supervised_only
 # compare against known_tension_mod/known_damp_mod (via instrument_param_loss)
 # land in the same regime those known values do, instead of being off by
@@ -105,8 +105,21 @@ APPLY_DAMP_AND_TENSION_MOD = True
 # physically-reasonable per-step nudge, rather than an unscaled, order-1
 # log_modifier that compute_tension's live `10 ** x` would turn into a full
 # order-of-magnitude (or worse) multiplicative shock each step.
-TENSION_MOD_SCALE = 0.001
-DAMP_MOD_SCALE = 0.001
+#
+# tension_mod is in decades of tension, i.e. half that of frequency: 0.1 is ~2
+# semitones for an activation of 1.  Over 116 synthetic examples (known mods,
+# otherwise as random_synthetic_control_signals draws them), the median
+# relative change to the spectrogram is 0.5% at 0.001 (~2 cents, the scale
+# until 2026-12-26: next to nothing to recover it from), 4% at 0.01, 10% at
+# 0.1 and 12% at 0.3.  Checkpoints from before then expect 0.001.
+TENSION_MOD_SCALE = 0.1
+# damp_mod is added to each node's per-frame decay multiplier.  This is
+# negative, and activations are rectified, so the mod can only ever make a
+# decay faster, muting a ringing node.  With a positive scale it could only
+# lengthen one, and would run into the multiplier's ceiling of 1.  Measured as
+# above: 0.01% at 0.001 (the scale until 2026-12-26), 0.4% at 0.3, but 0.8% at
+# -0.1 and 2.4% at -0.3.
+DAMP_MOD_SCALE = -0.3
 
 # which analysis/encoder architecture InstrumentAutoencoder uses, one of:
 #   'unet'        -- UNetAnalysis: the instrument latent comes from the
@@ -1183,6 +1196,17 @@ def ste_relu(x: torch.Tensor, slope: float) -> torch.Tensor:
     return leaky + (hard - leaky).detach()
 
 
+def keep_most_salient(x: torch.Tensor, salience: torch.Tensor, n_to_keep: int) -> torch.Tensor:
+    """
+    x, (batch, channels, time), zero except where salience is among the
+    n_to_keep largest of its batch item.  Unlike sparsify(x, salience=...),
+    the kept values are x's own, not multiplied by salience.
+    """
+    flat = x.flatten(1)
+    indices = torch.topk(salience.flatten(1), n_to_keep, dim=-1).indices
+    return torch.zeros_like(flat).scatter(1, indices, flat.gather(1, indices)).view_as(x)
+
+
 class ControlSignalCreator(nn.Module):
 
     def __init__(
@@ -1327,8 +1351,9 @@ class InstrumentAutoencoder(nn.Module):
             rectify_slope=None if SPARSIFY else STE_RELU_SLOPE)
         self.tension = ControlSignalCreator(
             channels, n_nodes, n_to_keep=16, sparsify=True)
+        # rectified, so damp_mod can only shorten decays (see DAMP_MOD_SCALE)
         self.damp = ControlSignalCreator(
-            channels, n_nodes, n_to_keep=16, sparsify=True)
+            channels, n_nodes, n_to_keep=16, sparsify=True, rectify_slope=STE_RELU_SLOPE)
 
         self.verb = NeuralReverb.from_directory(
             Config.impulse_response_path(), samplerate=22050, n_samples=n_samples)
@@ -2370,13 +2395,13 @@ class LayerController(nn.Module):
         return sum([l.total_damp_cost() for l in self.layers])
 
     def materialize_damping_mod(self):
-        dm = self.damp_mod * 0.001
-        dm = sparsify(dm, n_to_keep=16, salience=torch.abs(dm))
-        return dm
+        # rectified, so it can only shorten decays (see DAMP_MOD_SCALE)
+        dm = sparsify(ste_relu(self.damp_mod, STE_RELU_SLOPE), n_to_keep=16)
+        return dm * DAMP_MOD_SCALE
 
     def materialize_tension_mod(self):
-        tm = self.tension_mod * 0.001
-        tm = sparsify(tm, n_to_keep=16, salience=torch.abs(tm))
+        tm = self.tension_mod * TENSION_MOD_SCALE
+        tm = keep_most_salient(tm, torch.abs(tm), n_to_keep=16)
         return tm
 
     def materialize_forces(
@@ -2780,6 +2805,9 @@ SYNTHETIC_LOG10_OUTPUT_GAIN_RANGE = (-1., 0.2)
 # per router: from nodes that are all but independent, to (with 32 nodes) as
 # much arriving from the other nodes as from a node's own channel
 SYNTHETIC_LOG10_ROUTER_SPREAD_RANGE = (-3., -0.5)
+# log10 of the size of each force, and of each tension/damping mod relative to
+# TENSION_MOD_SCALE/DAMP_MOD_SCALE: 20 dB, from soft to hard
+SYNTHETIC_LOG10_AMPLITUDE_RANGE = (-1., 0.)
 # softmax logits: from even blends to all but pure excitations
 SYNTHETIC_EXCITATION_LOGIT_RANGE = (-5., 5.)
 # room weights are U(0, 1) ** this, so a few rooms dominate, and different
@@ -2964,15 +2992,19 @@ def random_synthetic_control_signals(
     reusing the model's overall n_to_keep (which is typically much larger);
     tension_mod/damp_mod match the n_to_keep=16 the model's own
     self.tension/self.damp heads already use.
+
+    Which elements are nonzero and how large they are (see
+    SYNTHETIC_LOG10_AMPLITUDE_RANGE) are drawn separately: keeping the
+    largest of many uniform draws would leave them all within 1% of 1.
     """
     def sparse_signal(scale: float, n_to_keep: int):
-        x = torch.zeros(batch_size, n_nodes, n_frames, device=device).uniform_(0, 1)
-        x = sparsify(x, n_to_keep=n_to_keep)
-        return x * scale
+        amplitude = 10 ** torch.zeros(
+            batch_size, n_nodes, n_frames, device=device).uniform_(*SYNTHETIC_LOG10_AMPLITUDE_RANGE)
+        return keep_most_salient(amplitude, torch.rand_like(amplitude), n_to_keep) * scale
 
     cs = sparse_signal(1.0, n_to_keep=randint(16, 32))
-    tension_mod = sparse_signal(0.001, n_to_keep=16)
-    damp_mod = sparse_signal(0.001, n_to_keep=16)
+    tension_mod = sparse_signal(TENSION_MOD_SCALE, n_to_keep=16)
+    damp_mod = sparse_signal(DAMP_MOD_SCALE, n_to_keep=16)
     return cs, tension_mod, damp_mod
 
 
@@ -3058,12 +3090,12 @@ def normalize_synthetic(
 
 # instrument_param_loss's weight on its forces term, relative to the rest of
 # it (the instrument).  That term is an L1 summed over every frame (256 at
-# 2 ** 17 samples), so unweighted, its gradient into the shared encoder was
-# ~500x that of every instrument term together (at init, measured on
-# synthetic examples), and decided almost alone what the encoder learned from
-# the parameter loss.  This puts them on about an equal footing.  Set by
-# --force-weight.
-FORCE_WEIGHT = 0.002
+# 2 ** 17 samples), so its gradient into the shared encoder is large while the
+# estimated forces are still dense: at init, unweighted, ~500x every
+# instrument term's together, but only ~2x 6000 steps into a
+# self_supervised_only run, once they're sparse.  This lets it lead early on,
+# then puts it at about half the instrument's.  Set by --force-weight.
+FORCE_WEIGHT = 0.2
 
 
 def instrument_param_loss(
@@ -3109,11 +3141,10 @@ def instrument_param_loss(
     every layer), so they have no node permutation to worry about: compared
     directly, once (bow tension in log-space, as tension below).
 
-    filters/filters_mix are left out of this loss for now: they're
-    vector-valued per node, so there's no simple scalar sort key, and a real
-    fix needs actual bipartite (Hungarian) matching on a combined per-node
-    descriptor -- left for later rather than papering over it with an
-    arbitrary/unstable proxy.
+    filters/filters_mix are left out of this loss: they're
+    vector-valued per node, so there's no simple scalar sort key.
+    matched_param_loss, which finds an actual node correspondence, covers
+    them, and the pairing of fields within a node.
 
     Tension is compared in log-space: its real-space range (~1e4-1e8) is
     many orders of magnitude wider than every other field here, so a plain
@@ -3173,6 +3204,262 @@ def instrument_param_loss(
             + torch.abs(known_force_router_svals - est_force_router_svals).sum() \
             + torch.abs(known_tension_router_svals - est_tension_router_svals).sum() \
             + torch.abs(kp.output_gain - ep.output_gain).sum()
+
+    return loss
+
+
+# control_gram_loss's weight on its forces and its mods terms, relative to
+# instrument_param_loss, as FORCE_WEIGHT is; 0 disables them.  Unweighted,
+# their gradients into the (transformer) encoder have norms of ~0.03 and ~0.7
+# at init, and ~1.4 and ~0.9 6000 steps into a self_supervised_only run, where
+# the instrument terms' are ~30-50.  Set by --gram-weight and
+# --mod-gram-weight.
+GRAM_WEIGHT = 100.
+MOD_GRAM_WEIGHT = 30.
+# decay lengths, in frames, of the smoothing applied before each Gram matrix;
+# 0 is none.  Unsmoothed, an event one frame off costs as much as one that's
+# nowhere near, so the longer ones are what pull nearly-right events into place.
+GRAM_DECAY_FRAMES = (0., 2., 8.)
+
+
+def causal_smooth(x: torch.Tensor, decay_frames: float) -> torch.Tensor:
+    """
+    x, (..., time), with each value ringing on after it as
+    exp(-t / decay_frames), scaled so a lone event has the same energy
+    whatever the decay.  Strictly causal: no output depends on later input.
+    """
+    if decay_frames <= 0:
+        return x
+    t = torch.arange(x.shape[-1], device=x.device, dtype=x.dtype)
+    lag = t[:, None] - t[None, :]
+    kernel = torch.where(lag >= 0, torch.exp(-lag.clamp(min=0) / decay_frames), torch.zeros_like(lag))
+    return (x @ kernel.T) * math.sqrt(1 - math.exp(-2 / decay_frames))
+
+
+def gram_distance(known: List[torch.Tensor], est: List[torch.Tensor], eps: float = 1e-8) -> torch.Tensor:
+    """
+    How different the time x time Gram matrices of two sets of
+    (batch, channels, time) signals are, averaged over GRAM_DECAY_FRAMES and
+    summed over the batch.  The signals in a set share their channel axis,
+    and are laid end to end in time (after smoothing, so none rings on into
+    the next).
+
+    Entry (s, t) is the inner product of frames s and t: how strongly the
+    same channels are active at both.  Reordering channels leaves it
+    unchanged, while moving an event to another channel, or in time, doesn't.
+
+    The distance is |K - E| / (|K| + |E|), with Frobenius norms: 0 only when
+    they're equal, level included, and at most 1.  A plain L1 is quadratic in
+    the signals, so its gradients shrank ~1e5x as the estimated forces went
+    from dense (at init) to sparse, and no one weight suited both.  It also
+    scores silence better than misplaced events, where here silence is the
+    worst there is (1, vs. ~0.7 for events of the right level, all misplaced).
+    """
+    def gram(signals: List[torch.Tensor], decay: float) -> torch.Tensor:
+        x = torch.cat([causal_smooth(s, decay) for s in signals], dim=-1)
+        return x.transpose(1, 2) @ x
+
+    def norm(x: torch.Tensor) -> torch.Tensor:
+        # eps keeps the gradient finite at 0
+        return torch.sqrt((x ** 2).sum(dim=(1, 2)) + eps)
+
+    total = 0.
+    for decay in GRAM_DECAY_FRAMES:
+        k, e = gram(known, decay), gram(est, decay)
+        total = total + (norm(k - e) / (norm(k) + norm(e))).sum()
+    return total / len(GRAM_DECAY_FRAMES)
+
+
+def control_gram_loss(
+        known_cs: torch.Tensor, est_cs: torch.Tensor,
+        known_tension_mod: torch.Tensor, est_tension_mod: torch.Tensor,
+        known_damp_mod: torch.Tensor, est_damp_mod: torch.Tensor) -> torch.Tensor:
+    """
+    Complements instrument_param_loss's channel-summed comparisons, which
+    can't tell which events share a channel, with permutation-invariant ones
+    that can (see gram_distance).  All signals are at the control rate.
+
+    tension_mod and damp_mod share the node axis, so they're compared
+    together, end to end in time: the cross terms check that the two land on
+    the same nodes.  They're put back on the forces' ~unit scale first.
+
+    A Gram matrix alone is blind to any rotation of the channels, not just
+    reordering.  For non-negative signals, the channel sums rule most of
+    that out: splitting an event between channels keeps the Gram matrix's
+    diagonal only if it raises the sum.
+    """
+    loss = torch.zeros((), device=est_cs.device)
+    if GRAM_WEIGHT > 0:
+        loss = loss + GRAM_WEIGHT * gram_distance([known_cs], [est_cs])
+    if MOD_GRAM_WEIGHT > 0:
+        loss = loss + MOD_GRAM_WEIGHT * gram_distance(
+            [known_tension_mod / TENSION_MOD_SCALE, known_damp_mod / DAMP_MOD_SCALE],
+            [est_tension_mod / TENSION_MOD_SCALE, est_damp_mod / DAMP_MOD_SCALE])
+    return loss
+
+
+# matched_param_loss's weights on its signals (forces, mods) and on its
+# per-node parameters, relative to instrument_param_loss; 0 disables either.
+# Their encoder gradients' norms, weighted, are ~30-60 and ~25-35, vs. the
+# instrument terms' ~30-50 (measured as for GRAM_WEIGHT).  Set by
+# --match-signal-weight and --match-node-weight.
+MATCH_SIGNAL_WEIGHT = 10.
+MATCH_NODE_WEIGHT = 0.3
+
+
+def signal_distance(known: torch.Tensor, est: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """
+    |k - e| / (|k| + |e|) between (batch, channels, time) signals whose
+    channels are in the same order, averaged over GRAM_DECAY_FRAMES and summed
+    over the batch.  As gram_distance: from 0 to 1, where silence is 1.
+    """
+    def norm(x: torch.Tensor) -> torch.Tensor:
+        return torch.sqrt((x ** 2).sum(dim=(1, 2)) + eps)
+
+    total = 0.
+    for decay in GRAM_DECAY_FRAMES:
+        k, e = causal_smooth(known, decay), causal_smooth(est, decay)
+        total = total + (norm(k - e) / (norm(k) + norm(e))).sum()
+    return total / len(GRAM_DECAY_FRAMES)
+
+
+@torch.no_grad()
+def signal_cost(known: torch.Tensor, est: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """
+    (batch, known channels, est channels) squared distances between channels,
+    averaged over GRAM_DECAY_FRAMES, relative to the known signal's mean
+    energy per channel
+    """
+    total = sum(
+        torch.cdist(causal_smooth(known, decay), causal_smooth(est, decay)) ** 2
+        for decay in GRAM_DECAY_FRAMES) / len(GRAM_DECAY_FRAMES)
+    return total / ((known ** 2).sum(dim=-1).mean(dim=-1)[:, None, None] + eps)
+
+
+@torch.no_grad()
+def assign(cost: torch.Tensor) -> torch.Tensor:
+    """
+    (batch, n, n) costs -> (batch, n) indices: the estimated row to pair with
+    each known one, one-to-one, for the lowest total cost (the Hungarian
+    algorithm, on the CPU)
+    """
+    # non-finite costs would raise here, before TrainingGuard can handle the
+    # bad step; the loss itself still carries them
+    c = torch.nan_to_num(cost.float(), nan=1e6, posinf=1e6, neginf=-1e6).cpu().numpy()
+    return torch.stack([
+        torch.from_numpy(linear_sum_assignment(x)[1]) for x in c]).to(cost.device)
+
+
+def reorder(x: torch.Tensor, index: torch.Tensor, dim: int = 1) -> torch.Tensor:
+    """x, (batch, ...), with `dim` put in the order of index, (batch, n)"""
+    shape = [1] * x.dim()
+    shape[0], shape[dim] = index.shape
+    return torch.take_along_dim(x, index.view(shape), dim=dim)
+
+
+def node_features(p: InstrumentDefinitionTensors) -> torch.Tensor:
+    """
+    one layer's per-node scalars, (batch, nodes, 5), each on a scale where
+    differences of ~1 are large: log10 tension, log10 of the damping *loss*
+    (so a resonance twice as long differs as much wherever it is), mass, gain
+    and the dry weight
+    """
+    return torch.cat([
+        torch.log10(p.tension + 1e-8),
+        torch.log10(1 - p.damping + 1e-8),
+        p.mass,
+        p.gains[..., None],
+        p.filters_mix[..., :1],
+    ], dim=-1)
+
+
+def wet_filters(p: InstrumentDefinitionTensors) -> torch.Tensor:
+    """
+    (batch, nodes, taps): each node's filter as it's heard, unit_norm'd and
+    scaled by its wet weight, so flipping the sign of both changes nothing
+    """
+    return unit_norm(p.filters) * p.filters_mix[..., 1:]
+
+
+def routed_forces(cs: torch.Tensor, params: List[InstrumentDefinitionTensors]) -> List[torch.Tensor]:
+    """the forces that reach each layer's nodes, as execute_parallel_layer routes them"""
+    routed = []
+    for p in params:
+        forces = torch.einsum('bct,bcd->bdt', cs, p.force_router)
+        routed.append(forces)
+        if FORWARD_FORCE:
+            cs = forces
+    return routed
+
+
+def matched_param_loss(
+        known_cs: torch.Tensor, est_cs: torch.Tensor,
+        known_tension_mod: torch.Tensor, est_tension_mod: torch.Tensor,
+        known_damp_mod: torch.Tensor, est_damp_mod: torch.Tensor,
+        known_params: List[InstrumentDefinitionTensors],
+        est_params: List[InstrumentDefinitionTensors]) -> torch.Tensor:
+    """
+    Finds which estimated node is which known node, and likewise for control
+    channels, then compares them directly.  Where instrument_param_loss sorts
+    each field by itself, this checks that the right mass is on the node with
+    the right tension, struck at the right times, and so on, and covers the
+    filters and individual router weights.
+
+    There are just two orders to find per example:
+      - nodes, one order for every layer, since tension_mod and damp_mod are
+        added to the same node indices in all of them.  Paired by their
+        parameters, their mods and the forces that reach them; the last don't
+        depend on the order of control channels, so nodes can go first.
+      - control channels, by their signals and router weights
+
+    The pairing itself has no gradient, only the comparison does.  It's
+    redone every step, so it may jump around while estimates are still poor.
+    """
+    tension_mods = known_tension_mod / TENSION_MOD_SCALE, est_tension_mod / TENSION_MOD_SCALE
+    damp_mods = known_damp_mod / DAMP_MOD_SCALE, est_damp_mod / DAMP_MOD_SCALE
+    routed = list(zip(routed_forces(known_cs, known_params), routed_forces(est_cs, est_params)))
+    layers = list(zip(known_params, est_params))
+
+    with torch.no_grad():
+        node_cost = signal_cost(*tension_mods) + signal_cost(*damp_mods)
+        for (kp, ep), (kf, ef) in zip(layers, routed):
+            node_cost = node_cost \
+                + torch.cdist(node_features(kp), node_features(ep), p=1) \
+                + torch.cdist(wet_filters(kp), wet_filters(ep)) \
+                + signal_cost(kf, ef)
+        nodes = assign(node_cost)
+
+        channel_cost = signal_cost(known_cs, est_cs)
+        # with FORWARD_FORCE, only the first layer hears the control channels
+        for kp, ep in layers[:1] if FORWARD_FORCE else layers:
+            channel_cost = channel_cost + torch.cdist(
+                kp.force_router, reorder(ep.force_router, nodes, dim=2), p=1)
+        channels = assign(channel_cost)
+
+    loss = torch.zeros((), device=est_cs.device)
+
+    if MATCH_SIGNAL_WEIGHT > 0:
+        signals = signal_distance(known_cs, reorder(est_cs, channels)) \
+            + signal_distance(tension_mods[0], reorder(tension_mods[1], nodes)) \
+            + signal_distance(damp_mods[0], reorder(damp_mods[1], nodes)) \
+            + sum(signal_distance(kf, reorder(ef, nodes)) for kf, ef in routed) / len(routed)
+        loss = loss + MATCH_SIGNAL_WEIGHT * signals
+
+    if MATCH_NODE_WEIGHT > 0:
+        params = 0.
+        for i, (kp, ep) in enumerate(layers):
+            filter_error = wet_filters(kp) - reorder(wet_filters(ep), nodes)
+            rows = nodes if FORWARD_FORCE and i > 0 else channels
+            force_router = reorder(reorder(ep.force_router, rows, dim=1), nodes, dim=2)
+            params = params \
+                + torch.abs(node_features(kp) - reorder(node_features(ep), nodes)).sum() \
+                + torch.sqrt((filter_error ** 2).sum(dim=-1) + 1e-8).sum() \
+                + torch.abs(kp.force_router - force_router).sum()
+            # nothing is routed into the first layer's tension
+            if i > 0:
+                tension_router = reorder(reorder(ep.tension_router, nodes, dim=1), nodes, dim=2)
+                params = params + torch.abs(kp.tension_router - tension_router).sum()
+        loss = loss + MATCH_NODE_WEIGHT * params
 
     return loss
 
@@ -3550,8 +3837,9 @@ PARAM_WEIGHT = 1e5
 
 def synthetic_example_loss(model: 'InstrumentAutoencoder', example: dict) -> Tuple[torch.Tensor, torch.Tensor, dict]:
     """
-    (reconstruction loss, parameter-recovery loss times PARAM_WEIGHT, {terms
-    and outputs}) for a make_synthetic_example example
+    (reconstruction loss, parameter-recovery loss -- instrument_param_loss
+    plus control_gram_loss and matched_param_loss -- times PARAM_WEIGHT, {terms and outputs}) for a
+    make_synthetic_example example
     """
     synthetic_audio = example['synthetic_audio']
     _, synth_recon = model.forward(synthetic_audio)
@@ -3568,8 +3856,17 @@ def synthetic_example_loss(model: 'InstrumentAutoencoder', example: dict) -> Tup
         example['known_params'], est_params,
         example['known_rooms'], est_rooms,
         example['known_wet_dry'], est_wet_dry)
-    return synth_recon_loss, param_loss, dict(
-        synth_recon=synth_recon, synth_info_loss=synth_info_loss,
+    gram_loss = PARAM_WEIGHT * control_gram_loss(
+        example['known_cs'], est_cs,
+        example['known_tension_mod'], est_tension_mod,
+        example['known_damp_mod'], est_damp_mod)
+    match_loss = PARAM_WEIGHT * matched_param_loss(
+        example['known_cs'], est_cs,
+        example['known_tension_mod'], est_tension_mod,
+        example['known_damp_mod'], est_damp_mod,
+        example['known_params'], est_params)
+    return synth_recon_loss, param_loss + gram_loss + match_loss, dict(
+        synth_recon=synth_recon, synth_info_loss=synth_info_loss, gram_loss=gram_loss, match_loss=match_loss,
         est_cs=est_cs, est_tension_mod=est_tension_mod, est_damp_mod=est_damp_mod)
 
 
@@ -3916,6 +4213,8 @@ def self_supervised(
             *(() if adversary is None else ('adv', adv_loss.item(), 'disc', adversary.last_disc_loss)),
             'synth_recon', synth_recon_loss.item(),
             'param', param_loss.item(),
+            'gram', synth['gram_loss'].item(),
+            'match', synth['match_loss'].item(),
             *(() if GUIDE_FRACTION == 0 else ('guided', int(example['guided'].sum()))),
             'sparsity', real['sparsity'].item(),
             'real_info', real['info_loss'].item(),
@@ -4018,6 +4317,8 @@ def self_supervised_only(
             'synth_recon', synth_recon_loss.item(),
             *(() if adversary is None else ('adv', adv_loss.item(), 'disc', adversary.last_disc_loss)),
             'param', param_loss.item(),
+            'gram', synth['gram_loss'].item(),
+            'match', synth['match_loss'].item(),
             *(() if GUIDE_FRACTION == 0 else ('guided', int(example['guided'].sum()))),
             'synth_info', synth['synth_info_loss'].item(),
             'synth_norm', avg_norm(synthetic_audio).item(),
@@ -4851,6 +5152,21 @@ if __name__ == '__main__':
         help='self_supervised/self_supervised_only: weight of the known vs. estimated forces within the '
              'parameter loss, relative to the instrument terms (see FORCE_WEIGHT)')
     parser.add_argument(
+        '--gram-weight', type=float, default=GRAM_WEIGHT,
+        help='self_supervised/self_supervised_only: weight, within the parameter loss, of the known vs. '
+             "estimated forces' time x time Gram matrices; 0 disables it (see control_gram_loss)")
+    parser.add_argument(
+        '--mod-gram-weight', type=float, default=MOD_GRAM_WEIGHT,
+        help='--gram-weight, for the tension and damping mods')
+    parser.add_argument(
+        '--match-signal-weight', type=float, default=MATCH_SIGNAL_WEIGHT,
+        help='self_supervised/self_supervised_only: weight, within the parameter loss, of the known vs. '
+             'estimated forces and mods, once their channels are paired up; 0 disables it '
+             '(see matched_param_loss)')
+    parser.add_argument(
+        '--match-node-weight', type=float, default=MATCH_NODE_WEIGHT,
+        help='--match-signal-weight, for the per-node parameters and the routers')
+    parser.add_argument(
         '--param-weight', type=float, default=PARAM_WEIGHT,
         help='self_supervised/self_supervised_only: weight of the parameter-recovery loss, relative to '
              "the reconstruction loss, whose gradients are much larger (see PARAM_WEIGHT)")
@@ -4900,6 +5216,10 @@ if __name__ == '__main__':
     RELATION_K = args.relation_k
     PARAM_WEIGHT = args.param_weight
     FORCE_WEIGHT = args.force_weight
+    GRAM_WEIGHT = args.gram_weight
+    MOD_GRAM_WEIGHT = args.mod_gram_weight
+    MATCH_SIGNAL_WEIGHT = args.match_signal_weight
+    MATCH_NODE_WEIGHT = args.match_node_weight
     ADV_WEIGHT = args.adv_weight
     if not 0 <= args.guide_fraction <= 1:
         parser.error('--guide-fraction must be in [0, 1]')
