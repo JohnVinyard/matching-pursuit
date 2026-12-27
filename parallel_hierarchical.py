@@ -147,7 +147,7 @@ EVENT_WEIGHT = 45.
 # and ~1 for the blur loss): the reconstruction's gradients, through the
 # oscillators, are far larger, ~1e3x the parameter loss's in the encoder with
 # the blur loss, and ~1e7x with parallel.py's summed multiband loss
-PARAM_WEIGHT = 1e6
+PARAM_WEIGHT = 1e5
 
 # the reconstruction loss: 'blur' (this script's, see the module docstring)
 # or one of parallel.py's ('multiband', 'pointcloud', 'hybrid',
@@ -156,7 +156,7 @@ LOSS = 'blur'
 # weight on parallel.information_loss.  Not parallel.INFORMATION_COEFF, which
 # is sized for its summed spectrogram loss (~1e4): the blur loss is relative,
 # as the information loss is, so here ~1 is already a comparable weight
-INFORMATION_COEFF = 1
+INFORMATION_COEFF = 0
 # blur loss: which axes the levels blur ('both', 'time', 'freq', 'none'),
 # and whether each blurred level is rescaled to the unblurred total
 BLUR = 'both'

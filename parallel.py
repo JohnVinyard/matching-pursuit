@@ -5,7 +5,7 @@ import os
 import time
 import struct
 from builtins import enumerate
-from dataclasses import dataclass, fields as dataclass_fields
+from dataclasses import dataclass, fields as dataclass_fields, replace
 from typing import Iterable, Tuple, Callable, List, Union
 from urllib.parse import urlunparse, quote
 
@@ -184,7 +184,7 @@ TRANSFORMER_LEVEL_MODE = 'relative'
 # ENCODER_ARCH is 'unet', since that path has no attn/latents_attn at all.
 USE_ATTENTION_NORM = True
 
-N_NODES = 32
+N_NODES = 64
 
 # analysis arch
 DO_NORM = False
@@ -2422,6 +2422,10 @@ class LayerController(nn.Module):
         f = sparsify(f, n_to_keep=n_to_keep or self.n_to_keep)
         return f
 
+    def peak_force(self) -> float:
+        """the largest force the instrument is currently being driven with"""
+        return self.materialize_forces().max().item()
+
     def compression_ratio(self):
         # For each sparse event, we need amplitude, time, and control_plane dimension
 
@@ -3392,6 +3396,31 @@ def routed_forces(cs: torch.Tensor, params: List[InstrumentDefinitionTensors]) -
     return routed
 
 
+def node_param_loss(
+        known_params: List[InstrumentDefinitionTensors],
+        est_params: List[InstrumentDefinitionTensors],
+        nodes: torch.Tensor, channels: torch.Tensor) -> torch.Tensor:
+    """
+    compares every layer's per-node parameters, filters and routers directly.
+    nodes, channels: (batch, n), which estimated node/control channel goes
+    with each known one (see assign)
+    """
+    loss = 0.
+    for i, (kp, ep) in enumerate(zip(known_params, est_params)):
+        filter_error = wet_filters(kp) - reorder(wet_filters(ep), nodes)
+        rows = nodes if FORWARD_FORCE and i > 0 else channels
+        force_router = reorder(reorder(ep.force_router, rows, dim=1), nodes, dim=2)
+        loss = loss \
+            + torch.abs(node_features(kp) - reorder(node_features(ep), nodes)).sum() \
+            + torch.sqrt((filter_error ** 2).sum(dim=-1) + 1e-8).sum() \
+            + torch.abs(kp.force_router - force_router).sum()
+        # nothing is routed into the first layer's tension
+        if i > 0:
+            tension_router = reorder(reorder(ep.tension_router, nodes, dim=1), nodes, dim=2)
+            loss = loss + torch.abs(kp.tension_router - tension_router).sum()
+    return loss
+
+
 def matched_param_loss(
         known_cs: torch.Tensor, est_cs: torch.Tensor,
         known_tension_mod: torch.Tensor, est_tension_mod: torch.Tensor,
@@ -3446,20 +3475,7 @@ def matched_param_loss(
         loss = loss + MATCH_SIGNAL_WEIGHT * signals
 
     if MATCH_NODE_WEIGHT > 0:
-        params = 0.
-        for i, (kp, ep) in enumerate(layers):
-            filter_error = wet_filters(kp) - reorder(wet_filters(ep), nodes)
-            rows = nodes if FORWARD_FORCE and i > 0 else channels
-            force_router = reorder(reorder(ep.force_router, rows, dim=1), nodes, dim=2)
-            params = params \
-                + torch.abs(node_features(kp) - reorder(node_features(ep), nodes)).sum() \
-                + torch.sqrt((filter_error ** 2).sum(dim=-1) + 1e-8).sum() \
-                + torch.abs(kp.force_router - force_router).sum()
-            # nothing is routed into the first layer's tension
-            if i > 0:
-                tension_router = reorder(reorder(ep.tension_router, nodes, dim=1), nodes, dim=2)
-                params = params + torch.abs(kp.tension_router - tension_router).sum()
-        loss = loss + MATCH_NODE_WEIGHT * params
+        loss = loss + MATCH_NODE_WEIGHT * node_param_loss(known_params, est_params, nodes, channels)
 
     return loss
 
@@ -3755,9 +3771,27 @@ def real_example_loss(model: 'InstrumentAutoencoder', batch: torch.Tensor) -> Tu
         resonance=resonance_stats(model.last_resonances))
 
 
+def sort_nodes_by_pitch(params: List[InstrumentDefinitionTensors]) -> List[InstrumentDefinitionTensors]:
+    """
+    the same instrument, with its nodes (and the control channels, which the
+    routers mostly map one-to-one to them) ordered by the last, audible
+    layer's tension, low to high, so that neighbours on the axis sound alike
+    """
+    order = torch.argsort(params[-1].tension[..., 0], dim=1)
+    per_node = ('mass', 'tension', 'filters', 'filters_mix', 'damping', 'gains')
+    routers = ('force_router', 'tension_router')
+    return [
+        replace(
+            p,
+            **{name: reorder(getattr(p, name), order) for name in per_node},
+            **{name: reorder(reorder(getattr(p, name), order, dim=1), order, dim=2) for name in routers})
+        for p in params]
+
+
 def make_synthetic_example(
         model: 'InstrumentAutoencoder', batch_size: int, device, known_cs: torch.Tensor = None,
-        guide_audio: torch.Tensor = None) -> dict:
+        guide_audio: torch.Tensor = None, sort_nodes: bool = False,
+        known_mods: Tuple[torch.Tensor, torch.Tensor] = None) -> dict:
     """
     known params/control signals -> known (peak-normalized) audio, for
     self_supervised and self_supervised_only.  Every known value is drawn
@@ -3772,6 +3806,13 @@ def make_synthetic_example(
     guide_audio: real clips, (batch, 1, n_samples), of any batch size.
     Ignored when GUIDE_FRACTION is 0.
 
+    sort_nodes: order the known instrument's nodes by pitch (see
+    sort_nodes_by_pitch).  The channels of known_cs and known_mods, when
+    given, are taken to be in that order.
+
+    known_mods: the (tension_mod, damp_mod) to use, each (batch, nodes,
+    n_frames), instead of random_synthetic_control_signals' rasters
+
     The returned `guided` is (batch,) bool: which instruments were guided.
     """
     hyper = model.hyper_params
@@ -3780,6 +3821,8 @@ def make_synthetic_example(
         batch_size=batch_size, n_nodes=n_nodes, n_frames=model.n_frames, device=device)
     if known_cs is None:
         known_cs = raster_cs
+    if known_mods is not None:
+        known_tension_mod, known_damp_mod = known_mods
     known_excitation = random_synthetic_excitation(batch_size, device)
     known_params = [
         random_synthetic_instrument(
@@ -3801,6 +3844,9 @@ def make_synthetic_example(
             known_params = [_choose_params(guided, g, k) for g, k in zip(guide_params, known_params)]
             known_rooms = _choose(guided, guide_rooms, known_rooms)
             known_wet_dry = _choose(guided, guide_wet_dry, known_wet_dry)
+
+    if sort_nodes:
+        known_params = sort_nodes_by_pitch(known_params)
 
     synthetic_audio = synthesize_known_signal(
         hyper=hyper,
@@ -3832,7 +3878,7 @@ def make_synthetic_example(
 #     ~4e8-2e9): reconstruction still wins by 100-1000x.  If tension
 #     recovery lags, tame those gradients rather than raising this further.
 # The ratios may well drift as training goes on.  Set by --param-weight.
-PARAM_WEIGHT = 1e5
+PARAM_WEIGHT = 1e4
 
 
 def synthetic_example_loss(model: 'InstrumentAutoencoder', example: dict) -> Tuple[torch.Tensor, torch.Tensor, dict]:
@@ -4589,7 +4635,7 @@ def encode_share_state_bytes(controller: 'LayerController', samplerate: int = 22
 
         # a full press on the web maps to the largest force the instrument
         # is currently being driven with
-        force_scale = controller.materialize_forces().max().item() / SHARE_STRIKE_PEAK
+        force_scale = controller.peak_force() / SHARE_STRIKE_PEAK
         if force_scale <= 0:
             force_scale = 1.0 / SHARE_STRIKE_PEAK
 
@@ -4841,6 +4887,31 @@ def _write_share_html(
 SHARE_EXPORT_EVERY = 500
 
 
+def export_share_link(
+        model: 'LayerController', iteration: int, share_uploader: Union[ShareUploader, None] = None,
+        html_path: Union[str, None] = None):
+    """
+    prints (and copies to the clipboard) a share link for `model`'s current
+    instrument, uploading it with share_uploader and writing a page of links
+    to html_path, when given.  A failure is only a warning, so it can't stop
+    training.
+    """
+    try:
+        state = encode_share_state_bytes(model)
+        query = share_fragment(state)
+        print(f'[share] iteration {iteration}: {query}')
+        uri = share_uploader(state) if share_uploader else None
+        if uri:
+            uri_query = f'?uri={quote(uri, safe="")}'
+            print(f'[share] iteration {iteration}: uploaded to {uri}, link: {SHARE_HTML_DEFAULT_BASE_URL}{uri_query}')
+        # the short link when there is one
+        _copy_to_clipboard(uri_query if uri else query)
+        if html_path:
+            _write_share_html(query, iteration, uri, html_path)
+    except Exception as e:
+        print(f'[share] failed to export share link at iteration {iteration}: {e}')
+
+
 def signed_control_image(x: torch.Tensor) -> torch.Tensor:
     """
     A signed (batch, nodes, frames) control signal (damp_mod, tension_mod)
@@ -4983,20 +5054,7 @@ def overfit_osc(
             excite_logger(excitation_history)
 
         if iteration > 0 and iteration % SHARE_EXPORT_EVERY == 0:
-            try:
-                state = encode_share_state_bytes(model)
-                query = share_fragment(state)
-                print(f'[share] iteration {iteration}: {query}')
-                uri = share_uploader(state) if share_uploader else None
-                if uri:
-                    uri_query = f'?uri={quote(uri, safe="")}'
-                    print(f'[share] iteration {iteration}: uploaded to {uri}, link: {SHARE_HTML_DEFAULT_BASE_URL}{uri_query}')
-                # the short link when there is one
-                _copy_to_clipboard(uri_query if uri else query)
-                if share_html:
-                    _write_share_html(query, iteration, uri)
-            except Exception as e:
-                print(f'[share] failed to export share link at iteration {iteration}: {e}')
+            export_share_link(model, iteration, share_uploader, SHARE_HTML_PATH if share_html else None)
 
     def model_eval(model: LayerController, _, target: torch.Tensor):
 

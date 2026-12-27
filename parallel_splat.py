@@ -18,9 +18,11 @@ decoded from the bottleneck (the pooled instrument latent) as a flat set of
                          sigmoid(.) between them in log space
         channel spread   likewise
         amplitude        forces: softplus(.), >= 0
-                         mods: linear (signed), times parallel.py's
-                         TENSION_MOD_SCALE / DAMP_MOD_SCALE, as its raster
-                         heads are scaled
+                         tension mods: linear (signed), times parallel.py's
+                         TENSION_MOD_SCALE
+                         damping mods: softplus(.), times its
+                         DAMP_MOD_SCALE, which is negative, so they can
+                         only make decays faster
 
     The max spread on each axis (MAX_TIME_SPREAD, MAX_CHANNEL_SPREAD, as
     fractions of the axis) is half the axis: one event can cover the whole
@@ -66,15 +68,26 @@ The `random` monitor drives the estimated instrument with a few random
 strikes instead of the decoded events (parallel_hierarchical's), rendered
 by this script's renderer, with the decoded mods.
 
-The self-supervised modes mirror parallel_hierarchical's: known random
-strikes (one channel each, MIN_TIME_SPREAD wide) are compared with the
-decoded force events by parallel_hierarchical.event_loss (each event's
-total force at its time centre: spread in time isn't compared), and the
-decoded mods are compared with parallel.py's known (raster) mods by
-parallel.instrument_param_loss, which compares node-summed time series, so
-it doesn't need them to be splats.
+--mode overfit_direct leaves the encoder, decoder MLP and hypernetworks out,
+as parallel.py's does: every event's raw parameters, and the instrument's
+(parallel.LayerController's), are optimized directly to fit one clip (see
+SplatController).
+
+The self-supervised modes mirror parallel_hierarchical's, but compare the
+known and decoded events, forces and mods alike, as point clouds (event_cloud_loss): paired
+one-to-one by the Hungarian algorithm, then compared by time centre, channel
+centre, spreads and amplitude.  The known events are splats too, at random
+continuous positions on both axes: strikes, as narrow as splats get, for the
+forces, and a range of widths for the mods (random_synthetic_splats).
+
+For a channel centre to be recoverable from audio, the channel axis has to
+mean something, so the known instruments' nodes are sorted by pitch
+(parallel.sort_nodes_by_pitch), and the decoded instrument is held to the
+same order: its nodes and routers are compared with the known ones in place
+(parallel.node_param_loss), with no matching.
 
     python parallel_splat.py --mode overfit
+    python parallel_splat.py --mode overfit_direct
     python parallel_splat.py --mode train
     python parallel_splat.py --mode self_supervised
     python parallel_splat.py --mode self_supervised_only
@@ -83,7 +96,7 @@ import math
 from argparse import ArgumentParser, BooleanOptionalAction
 from itertools import repeat
 from random import randint
-from typing import List, Tuple
+from typing import List, Tuple, Union
 
 import numpy as np
 import torch
@@ -132,9 +145,47 @@ INIT_CHANNEL_SPREAD = 0.3
 # parallel_hierarchical's leaves' total force per event at init, spread over
 # a few channels
 INIT_FORCE = 0.05
+# damping mods' initial amplitude, before DAMP_MOD_SCALE.  Not 0, which a
+# softplus only reaches where its gradient vanishes
+INIT_DAMP_MOD = 0.05
+
+# the self-supervised modes' known mods, for each of tension and damping: how
+# many events (at most --n-mod-events), and the ranges their spreads are drawn
+# from, log-uniformly: in frames, and in channels.  Amplitudes are drawn as
+# the forces' are, from H.SYNTHETIC_EVENT_AMPLITUDE, and tension bends go up
+# or down
+SYNTHETIC_N_MOD_EVENTS = (4, 8)
+SYNTHETIC_MOD_TIME_SPREAD = (MIN_MOD_TIME_SPREAD, 16.)
+SYNTHETIC_MOD_CHANNEL_SPREAD = (MIN_CHANNEL_SPREAD, 2.)
+
+# event_cloud_loss: what an event costs for being a whole axis away in time
+# or channel, and for each spread being at its max rather than its min,
+# relative to its being silent
+TIME_WEIGHT = 1.
+CHANNEL_WEIGHT = 1.
+SPREAD_WEIGHT = 0.1
+# the weights on event_cloud_loss, for the forces and for the mods, and on the
+# in-place comparison of the nodes' parameters, relative to
+# instrument_param_loss.
+# Unweighted, their gradients into the (transformer) encoder have norms of
+# ~0.01-0.1, ~0.05 and ~30-100 over the first ~80 self_supervised_only steps,
+# where the instrument terms' are ~7-17: these put all four on about an equal
+# footing
+EVENT_WEIGHT = 1000.
+MOD_WEIGHT = 300.
+NODE_WEIGHT = 0.2
+
+# overfit_direct's learning rate for the splats' raw parameters (the
+# instrument's are at parallel.LEARNING_RATE).  They're logits, which have to
+# move by whole units to take an event anywhere, and Adam moves each by about
+# the learning rate per step.  Over 300 steps on two clips, the loss went from
+# ~1.27 and ~1.31 to 1.26 and 1.25 at 1e-4, 1.24 and 1.20 at 1e-3, 0.95 and
+# 1.06 at 1e-2, and 0.87 and 1.07 at 3e-2
+SPLAT_LEARNING_RATE = 1e-2
 
 COLLECTION = 'parallel_splat'
 PORT = 9992
+SHARE_HTML_PATH = 'parallel_splat.html'
 
 
 def axis_length(n: int, max_spread: float) -> int:
@@ -214,22 +265,23 @@ class SplatGroup:
         ], axis=-1)
 
 
-class SplatDecoder(nn.Module):
+class SplatRenderer(nn.Module):
     """
-    the instrument latent -> N_EVENTS force splats and N_MOD_EVENTS tension-
-    and damping-mod splats (each), rendered to the audio-rate force plane
-    and the control-rate mod planes (see the module docstring)
+    everything about the splats but where their raw parameters come from:
+    how many there are, where they start, how raw parameters are squashed
+    into events, and how events are rendered to the audio-rate force plane
+    and the control-rate mod planes (see the module docstring).  Subclasses
+    supply the raw parameters: SplatDecoder, from a latent, and
+    DirectSplats, which are parameters themselves.
     """
 
     def __init__(
             self,
-            latent_dim: int,
             n_channels: int,
             n_samples: int,
             n_frames: int,
             n_events: int = N_EVENTS,
-            n_mod_events: int = N_MOD_EVENTS,
-            width: int = SPLAT_WIDTH):
+            n_mod_events: int = N_MOD_EVENTS):
 
         super().__init__()
         self.n_channels = n_channels
@@ -243,28 +295,19 @@ class SplatDecoder(nn.Module):
         self.channel_length = axis_length(n_channels, MAX_CHANNEL_SPREAD)
 
         self.groups = [n_events, n_mod_events, n_mod_events]
-        n_out = sum(self.groups) * SplatGroup.N_PARAMS
-        self.net = nn.Sequential(
-            nn.Linear(latent_dim, width),
-            nn.LeakyReLU(0.2),
-            nn.Linear(width, width),
-            nn.LeakyReLU(0.2),
-            nn.Linear(width, n_out),
-        )
+        self.n_raw = sum(self.groups) * SplatGroup.N_PARAMS
 
-        # the outputs start (nearly) at their biases, so the events start
-        # where init_biases puts them whatever the latent
-        biases = np.concatenate([
+    def init_raw(self) -> torch.Tensor:
+        """(n_raw,): the raw parameters every event starts at"""
+        return torch.from_numpy(np.concatenate([
             SplatGroup.init_biases(
-                n_events, INIT_TIME_SPREAD, INIT_CHANNEL_SPREAD,
+                self.n_events, INIT_TIME_SPREAD, INIT_CHANNEL_SPREAD,
                 amplitude=math.log(math.expm1(INIT_FORCE))),
-            SplatGroup.init_biases(n_mod_events, INIT_MOD_TIME_SPREAD, INIT_CHANNEL_SPREAD, amplitude=0.),
-            SplatGroup.init_biases(n_mod_events, INIT_MOD_TIME_SPREAD, INIT_CHANNEL_SPREAD, amplitude=0.),
-        ]).reshape(-1)
-        last = self.net[-1]
-        with torch.no_grad():
-            last.weight.mul_(0.1)
-            last.bias.copy_(torch.from_numpy(biases).float())
+            SplatGroup.init_biases(self.n_mod_events, INIT_MOD_TIME_SPREAD, INIT_CHANNEL_SPREAD, amplitude=0.),
+            SplatGroup.init_biases(
+                self.n_mod_events, INIT_MOD_TIME_SPREAD, INIT_CHANNEL_SPREAD,
+                amplitude=math.log(math.expm1(INIT_DAMP_MOD))),
+        ]).reshape(-1)).float()
 
     def channel_profiles(self, centers: torch.Tensor, spreads: torch.Tensor) -> torch.Tensor:
         """(batch, events) -> (batch, events, n_channels), each peaking at (about) 1"""
@@ -284,53 +327,127 @@ class SplatDecoder(nn.Module):
         return render_plane(
             time_centers, time_spreads, channel_weights, self.n_frames, self.mod_time_length, unit_area=False)
 
-    def events(self, latents: torch.Tensor) -> List[dict]:
+    def squash(self, raw: torch.Tensor) -> List[dict]:
         """
-        latents: (batch, latent_dim) -> the force, tension-mod and
-        damping-mod events, each a dict of (batch, events) time_center,
+        raw: (batch, n_raw) -> the force, tension-mod and damping-mod
+        events, each a dict of (batch, events) time_center,
         channel_center, time_spread (in samples or frames), channel_spread
-        (in channels), and amplitude (forces: >= 0, mods: before scaling)
+        (in channels), and amplitude (forces and damping: >= 0; mods: before
+        scaling)
         """
-        batch = latents.shape[0]
-        out = self.net(latents)
-        groups = torch.split(out, [g * SplatGroup.N_PARAMS for g in self.groups], dim=-1)
+        batch = raw.shape[0]
+        groups = torch.split(raw, [g * SplatGroup.N_PARAMS for g in self.groups], dim=-1)
         time_axes = [
             (MIN_TIME_SPREAD, MAX_TIME_SPREAD * self.n_samples),
             (MIN_MOD_TIME_SPREAD, MAX_TIME_SPREAD * self.n_frames),
             (MIN_MOD_TIME_SPREAD, MAX_TIME_SPREAD * self.n_frames)]
         events = []
-        for i, (raw, (t_lo, t_hi)) in enumerate(zip(groups, time_axes)):
-            tc, cc, ts, cs, amp = raw.reshape(batch, -1, SplatGroup.N_PARAMS).unbind(-1)
+        for i, (group, (t_lo, t_hi)) in enumerate(zip(groups, time_axes)):
+            tc, cc, ts, cs, amp = group.reshape(batch, -1, SplatGroup.N_PARAMS).unbind(-1)
             events.append(dict(
                 time_center=torch.sigmoid(tc),
                 channel_center=torch.sigmoid(cc),
                 time_spread=log_spread(ts, t_lo, t_hi),
                 channel_spread=log_spread(cs, MIN_CHANNEL_SPREAD, MAX_CHANNEL_SPREAD * self.n_channels),
-                amplitude=F.softplus(amp) if i == 0 else amp))
+                # only tension bends both ways
+                amplitude=amp if i == 1 else F.softplus(amp)))
         return events
 
-    def forward(self, latents: torch.Tensor) -> dict:
-        """
-        latents: (batch, latent_dim) -> dict(forces (batch, n_channels,
-        n_samples), tension_mod and damp_mod (batch, n_channels, n_frames),
-        events (force, tension, damp: see events()), event_forces (batch,
-        n_events, n_channels): each force event's force on each channel)
-        """
-        force_ev, tension_ev, damp_ev = self.events(latents)
+    def event_weights(self, ev: dict) -> torch.Tensor:
+        """(batch, events, n_channels): each event's amplitude on each channel"""
+        return ev['amplitude'][..., None] * self.channel_profiles(ev['channel_center'], ev['channel_spread'])
 
-        def weights(ev: dict) -> torch.Tensor:
-            return ev['amplitude'][..., None] * self.channel_profiles(ev['channel_center'], ev['channel_spread'])
+    def force_plane(self, ev: dict) -> torch.Tensor:
+        return self.render_forces(ev['time_center'], ev['time_spread'], self.event_weights(ev))
 
-        event_forces = weights(force_ev)
-        forces = self.render_forces(force_ev['time_center'], force_ev['time_spread'], event_forces)
-        tension_mod = self.render_mod(
-            tension_ev['time_center'], tension_ev['time_spread'], weights(tension_ev)) * P.TENSION_MOD_SCALE
-        damp_mod = self.render_mod(
-            damp_ev['time_center'], damp_ev['time_spread'], weights(damp_ev)) * P.DAMP_MOD_SCALE
+    def tension_plane(self, ev: dict) -> torch.Tensor:
+        return self.render_mod(ev['time_center'], ev['time_spread'], self.event_weights(ev)) * P.TENSION_MOD_SCALE
+
+    def damp_plane(self, ev: dict) -> torch.Tensor:
+        # clamped, since a narrow splat rings slightly below 0 around itself,
+        # and damping mods must never lengthen a decay
+        return torch.relu(
+            self.render_mod(ev['time_center'], ev['time_spread'], self.event_weights(ev))) * P.DAMP_MOD_SCALE
+
+    def render_events(self, force_ev: dict, tension_ev: dict, damp_ev: dict) -> dict:
+        """
+        squash()'s events -> dict(forces (batch, n_channels, n_samples),
+        tension_mod and damp_mod (batch, n_channels, n_frames), events
+        (force, tension, damp: see squash()), event_forces (batch, n_events,
+        n_channels): each force event's force on each channel)
+        """
         return dict(
-            forces=forces, tension_mod=tension_mod, damp_mod=damp_mod,
+            forces=self.force_plane(force_ev),
+            tension_mod=self.tension_plane(tension_ev),
+            damp_mod=self.damp_plane(damp_ev),
             events=dict(force=force_ev, tension=tension_ev, damp=damp_ev),
-            event_forces=event_forces)
+            event_forces=self.event_weights(force_ev))
+
+    def random_strikes(self, event_forces: torch.Tensor, n_events: int = None) -> torch.Tensor:
+        """
+        an audio-rate force plane of n_events random strikes (random
+        H.RANDOM_N_EVENTS when None), the narrowest force events there are:
+        each at a random position, on one random channel, as hard as
+        event_forces' (batch, events, n_channels) peak, per example, times a
+        random factor in H.RANDOM_EVENT_AMPLITUDE
+        """
+        batch, _, n_channels = event_forces.shape
+        dev = event_forces.device
+        n_events = n_events or randint(*H.RANDOM_N_EVENTS)
+
+        scale = event_forces.reshape(batch, -1).amax(dim=-1)            # (batch,)
+        positions = torch.rand(batch, n_events, device=dev)
+        channels = torch.randint(0, n_channels, (batch, n_events), device=dev)
+        amps = F.one_hot(channels, n_channels).to(scale.dtype) \
+            * torch.empty(batch, n_events, 1, device=dev).uniform_(*H.RANDOM_EVENT_AMPLITUDE) \
+            * scale[:, None, None]
+        return self.render_forces(positions, torch.full_like(positions, MIN_TIME_SPREAD), amps)
+
+
+class SplatDecoder(SplatRenderer):
+    """
+    the instrument latent -> N_EVENTS force splats and N_MOD_EVENTS tension-
+    and damping-mod splats (each), rendered (see the module docstring)
+    """
+
+    def __init__(self, latent_dim: int, width: int = SPLAT_WIDTH, **kwargs):
+        super().__init__(**kwargs)
+        self.net = nn.Sequential(
+            nn.Linear(latent_dim, width),
+            nn.LeakyReLU(0.2),
+            nn.Linear(width, width),
+            nn.LeakyReLU(0.2),
+            nn.Linear(width, self.n_raw),
+        )
+
+        # the outputs start (nearly) at their biases, so the events start
+        # where init_raw puts them whatever the latent
+        last = self.net[-1]
+        with torch.no_grad():
+            last.weight.mul_(0.1)
+            last.bias.copy_(self.init_raw())
+
+    def events(self, latents: torch.Tensor) -> List[dict]:
+        """latents: (batch, latent_dim) -> the events (see squash())"""
+        return self.squash(self.net(latents))
+
+    def forward(self, latents: torch.Tensor) -> dict:
+        """latents: (batch, latent_dim) -> the rendered events (see render_events())"""
+        return self.render_events(*self.events(latents))
+
+
+class DirectSplats(SplatRenderer):
+    """one example's splats, whose raw parameters are optimized directly"""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.raw = nn.Parameter(self.init_raw()[None])
+
+    def events(self) -> List[dict]:
+        return self.squash(self.raw)
+
+    def forward(self) -> dict:
+        return self.render_events(*self.events())
 
 
 class SplatInstrumentAutoencoder(H.HierarchicalInstrumentAutoencoder):
@@ -404,26 +521,77 @@ class SplatInstrumentAutoencoder(H.HierarchicalInstrumentAutoencoder):
     def random_forward(self, x: torch.Tensor, n_events: int = None) -> torch.Tensor:
         """
         the instrument estimated from x, driven by n_events random strikes
-        (random H.RANDOM_N_EVENTS when None) instead of its decoded force
-        events, with its decoded mods: each at a random position, on one
-        random channel, as hard as the decoded events' peak force (per
-        example) times a random factor in H.RANDOM_EVENT_AMPLITUDE
+        (see SplatRenderer.random_strikes) instead of its decoded force
+        events, with its decoded mods
         """
         est = self.estimate_params(x)
-        batch = x.shape[0]
-        n_events = n_events or randint(*H.RANDOM_N_EVENTS)
+        return self.synthesize(est, forces=self.splat.random_strikes(est['event_forces'], n_events))
 
-        scale = est['event_forces'].reshape(batch, -1).amax(dim=-1)            # (batch,)
-        positions = torch.rand(batch, n_events, device=x.device)
-        nodes = torch.randint(0, self.n_nodes, (batch, n_events), device=x.device)
-        amps = F.one_hot(nodes, self.n_nodes).to(scale.dtype) \
-            * torch.empty(batch, n_events, 1, device=x.device).uniform_(*H.RANDOM_EVENT_AMPLITUDE) \
-            * scale[:, None, None]
-        return self.synthesize(est, forces=self.render_strikes(positions, amps))
 
-    def render_strikes(self, positions: torch.Tensor, amps: torch.Tensor) -> torch.Tensor:
-        """positions: (batch, events), amps: (batch, events, n_nodes) -> the narrowest force events there"""
-        return self.splat.render_forces(positions, torch.full_like(positions, MIN_TIME_SPREAD), amps)
+class SplatController(P.LayerController):
+    """
+    parallel.LayerController (overfit_direct's model: the instrument's own
+    parameters, optimized directly, with no encoder or hypernetworks), with
+    its raster forces and mods replaced by DirectSplats, whose parameters
+    are optimized directly too.  The parent's forward() drives its layers
+    with whatever the materialize_* methods return.
+    """
+
+    def __init__(
+            self, n_layers: int, n_nodes: int, n_samples: int, control_rate: int,
+            n_events: int = N_EVENTS, n_mod_events: int = N_MOD_EVENTS):
+
+        if P.INTEGRATOR != 'sample_rate':
+            raise ValueError('the audio-rate event drive needs --integrator sample_rate')
+        super().__init__(n_layers=n_layers, n_nodes=n_nodes, n_samples=n_samples, control_rate=control_rate)
+        del self.forces, self.damp_mod, self.tension_mod
+        # what the parent's forward() passes to materialize_forces by default
+        self.forces = None
+        self.splat = DirectSplats(
+            n_channels=n_nodes,
+            n_samples=n_samples,
+            n_frames=self.n_frames,
+            n_events=n_events,
+            n_mod_events=n_mod_events)
+
+    @property
+    def total_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def compression_ratio(self) -> float:
+        return self.total_params / self.n_samples
+
+    def param_groups(self, splat_lr: float) -> List[dict]:
+        """Adam's groups: the splats at splat_lr, everything else at the default learning rate"""
+        splats = list(self.splat.parameters())
+        ids = {id(p) for p in splats}
+        return [
+            dict(params=[p for p in self.parameters() if id(p) not in ids]),
+            dict(params=splats, lr=splat_lr)]
+
+    def materialize_forces(
+            self, forces: torch.Tensor = None, do_upsample: bool = True, n_to_keep: int = None) -> torch.Tensor:
+        """the audio-rate force plane: `forces`, as they are, when given (nothing here is sparsified)"""
+        return self.splat.force_plane(self.splat.events()[0]) if forces is None else forces
+
+    def materialize_tension_mod(self) -> torch.Tensor:
+        return self.splat.tension_plane(self.splat.events()[1])
+
+    def materialize_damping_mod(self) -> torch.Tensor:
+        return self.splat.damp_plane(self.splat.events()[2])
+
+    def event_forces(self) -> torch.Tensor:
+        """(1, n_events, n_nodes): each force event's (total) force on each channel"""
+        return self.splat.event_weights(self.splat.events()[0])
+
+    def peak_force(self) -> float:
+        # not the force plane's peak, which falls as an event widens: the
+        # force of the strike the web demo's press stands in for
+        return self.event_forces().max().item()
+
+    def random_forward(self, sum_output: bool = True, n_events: int = None) -> Tuple[torch.Tensor, torch.Tensor]:
+        """driven by random strikes instead of its own force events, with its own mods"""
+        return self.forward(sum_output=sum_output, forces=self.splat.random_strikes(self.event_forces(), n_events))
 
 
 def splat_summary(est: dict) -> str:
@@ -463,7 +631,7 @@ def make_model_kwargs(n_samples: int, n_nodes: int, n_layers: int, args) -> dict
 CONTROL_LOGGERS = ['forces', 'tensionmod', 'dampmod']
 
 
-def log_control(model: SplatInstrumentAutoencoder, est: dict, control_loggers: List[conjure.Conjure]):
+def log_control(model: nn.Module, est: dict, control_loggers: List[conjure.Conjure]):
     forces_logger, tension_logger, damp_logger = control_loggers
     with torch.no_grad():
         forces_logger(H.forces_image(est['forces'][:1].detach(), model.n_frames))
@@ -471,7 +639,7 @@ def log_control(model: SplatInstrumentAutoencoder, est: dict, control_loggers: L
         damp_logger(P.signed_control_image(est['damp_mod'][:1].detach()))
 
 
-def describe(model: SplatInstrumentAutoencoder) -> str:
+def describe(model: Union[SplatInstrumentAutoencoder, SplatController]) -> str:
     return (
         f'loss {H.LOSS}' + (f' (blur {H.BLUR})' if H.LOSS == 'blur' else '') + '; '
         f'{model.splat.n_events} force splats, {model.splat.n_mod_events} tension and damping splats each; '
@@ -533,18 +701,108 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, args,
             guard.format_diagnostics())
 
 
+def random_synthetic_splats(
+        batch_size: int, max_events: int, n_events: Tuple[int, int],
+        time_spread: Tuple[float, float], channel_spread: Tuple[float, float], signed: bool = False) -> dict:
+    """
+    known events, as SplatRenderer.squash lays them out: a random number of
+    them in the n_events range, but never more than max_events, the number
+    the decoder has.  Centres are uniform over both axes, spreads
+    log-uniform in their ranges, and amplitudes H.SYNTHETIC_EVENT_AMPLITUDE,
+    of random sign if `signed`.
+    """
+    lo, hi = n_events
+    shape = batch_size, randint(min(lo, max_events), min(hi, max_events))
+
+    def log_uniform(lo: float, hi: float) -> torch.Tensor:
+        return lo * (hi / lo) ** torch.rand(shape, device=device)
+
+    amplitude = torch.empty(shape, device=device).uniform_(*H.SYNTHETIC_EVENT_AMPLITUDE)
+    if signed:
+        amplitude = torch.where(torch.rand(shape, device=device) < 0.5, -amplitude, amplitude)
+    return dict(
+        time_center=torch.rand(shape, device=device),
+        channel_center=torch.rand(shape, device=device),
+        time_spread=log_uniform(*time_spread),
+        channel_spread=log_uniform(*channel_spread),
+        amplitude=amplitude)
+
+
+# the event groups, in SplatRenderer.squash's order
+EVENT_GROUPS = ('force', 'tension', 'damp')
+
+
 @torch.no_grad()
 def make_synthetic_example(model: SplatInstrumentAutoencoder, batch_size: int) -> dict:
     """
-    parallel.make_synthetic_example, driven by known strikes (as
-    parallel_hierarchical's are: one random channel each, at a random
-    position), rendered as the narrowest force splats.  The known mods are
-    parallel.py's own (rasters).
+    parallel.make_synthetic_example, driven by known force and mod splats, on
+    an instrument whose nodes are sorted by pitch
     """
-    positions, amps = H.random_synthetic_events(batch_size, model.n_nodes, model.n_leaves, device)
+    strike = (MIN_TIME_SPREAD, MIN_TIME_SPREAD), (MIN_CHANNEL_SPREAD, MIN_CHANNEL_SPREAD)
+    gesture = SYNTHETIC_MOD_TIME_SPREAD, SYNTHETIC_MOD_CHANNEL_SPREAD
+    n_mods = model.splat.n_mod_events
+    events = [
+        random_synthetic_splats(batch_size, model.splat.n_events, H.SYNTHETIC_N_EVENTS, *strike),
+        random_synthetic_splats(batch_size, n_mods, SYNTHETIC_N_MOD_EVENTS, *gesture, signed=True),
+        random_synthetic_splats(batch_size, n_mods, SYNTHETIC_N_MOD_EVENTS, *gesture)]
+    planes = model.splat.render_events(*events)
     example = P.make_synthetic_example(
-        model, batch_size, device, known_cs=model.render_strikes(positions, amps))
-    return dict(known_positions=positions, known_event_forces=amps, **example)
+        model, batch_size, device, known_cs=planes['forces'],
+        known_mods=(planes['tension_mod'], planes['damp_mod']), sort_nodes=True)
+    # flat, since TrainingGuard's dumps expect a dict of tensors
+    return dict(
+        **{f'known_{group}_{k}': v for group, ev in zip(EVENT_GROUPS, events) for k, v in ev.items()},
+        **example)
+
+
+def event_cloud_loss(known: dict, est: dict, n_time: int, n_channels: int) -> Tuple[torch.Tensor, dict]:
+    """
+    known, est: events of one group, as SplatRenderer.squash lays them out,
+    with at least as many estimated as known, on a plane of n_time (samples
+    or frames, as their time spreads are) x n_channels.  Returns (the loss,
+    summed over the batch, {the pairs' median errors, for logging}).
+
+    Every known event is paired with a different estimated one, whichever
+    way costs least in total, where a pair costs
+
+        |known amplitude| * (weighted distance in time, channel and spreads)
+            + |known amplitude - estimated amplitude|
+
+    and each estimated event left over costs its own |amplitude|, so spare
+    events are pushed toward silence.  Distances are scaled by the known
+    amplitude, not the estimated one, so an event can't get out of being
+    misplaced by going quiet.
+    """
+    def coords(ev: dict) -> torch.Tensor:
+        """(batch, events, 4), each a fraction of its range, times its weight"""
+        def spread(x: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
+            return torch.log(x / lo) / math.log(hi / lo)
+
+        return torch.stack([
+            TIME_WEIGHT * ev['time_center'],
+            CHANNEL_WEIGHT * ev['channel_center'],
+            SPREAD_WEIGHT * spread(ev['time_spread'], MIN_TIME_SPREAD, MAX_TIME_SPREAD * n_time),
+            SPREAD_WEIGHT * spread(ev['channel_spread'], MIN_CHANNEL_SPREAD, MAX_CHANNEL_SPREAD * n_channels),
+        ], dim=-1)
+
+    known_amp, est_amp = known['amplitude'], est['amplitude']
+    distance = torch.abs(coords(known)[:, :, None] - coords(est)[:, None]).sum(dim=-1)
+    # (batch, known, est)
+    cost = known_amp.abs()[..., None] * distance + torch.abs(known_amp[..., None] - est_amp[:, None])
+    # pairing an event also saves what it would cost left over
+    saving = cost - est_amp.abs()[:, None]
+    pairs = P.assign(saving.detach())
+    loss = torch.gather(saving, 2, pairs[..., None]).sum() + est_amp.abs().sum()
+
+    with torch.no_grad():
+        def error(key: str) -> torch.Tensor:
+            return torch.abs(known[key] - torch.gather(est[key], 1, pairs)).median()
+
+        stats = dict(
+            time=error('time_center'),
+            channels=error('channel_center') * (n_channels - 1),
+            amplitude=error('amplitude'))
+    return loss, stats
 
 
 def synthetic_example_loss(
@@ -557,9 +815,21 @@ def synthetic_example_loss(
     est, recon = model.forward(target)
     recon_loss, info_loss = H.reconstruction_loss(P.maybe_max_norm(target), recon)
 
-    events = H.event_loss(
-        example['known_positions'], example['known_event_forces'],
-        est['events']['force']['time_center'], est['event_forces'])
+    n_samples = target.shape[-1]
+    clouds, event_stats = {}, {}
+    for group, n_time in zip(EVENT_GROUPS, (n_samples, model.n_frames, model.n_frames)):
+        est_events = est['events'][group]
+        known_events = {k: example[f'known_{group}_{k}'] for k in est_events}
+        clouds[group], stats = event_cloud_loss(known_events, est_events, n_time, model.n_nodes)
+        stats['time_ms'] = stats.pop('time') * n_samples / H.SAMPLERATE * 1000
+        event_stats[group] = stats
+    events, mods = clouds['force'], clouds['tension'] + clouds['damp']
+
+    # node for node: what holds the estimated instrument to the known one's
+    # order, without which channel centres would point at the wrong nodes
+    in_order = torch.arange(model.n_nodes, device=target.device).expand(target.shape[0], -1)
+    nodes = P.node_param_loss(example['known_params'], est['params_list'], in_order, in_order)
+
     instrument = P.instrument_param_loss(
         None, None,
         example['known_tension_mod'], est['tension_mod'],
@@ -567,9 +837,11 @@ def synthetic_example_loss(
         example['known_params'], est['params_list'],
         example['known_rooms'], est['rooms'],
         example['known_wet_dry'], est['wet_dry'])
-    param_loss = H.PARAM_WEIGHT * (H.EVENT_WEIGHT * events + instrument)
+    param_loss = H.PARAM_WEIGHT * (
+        EVENT_WEIGHT * events + MOD_WEIGHT * mods + NODE_WEIGHT * nodes + instrument)
     return recon_loss, param_loss, dict(
-        est=est, recon=recon, info_loss=info_loss, event_loss=events, instrument_loss=instrument)
+        est=est, recon=recon, info_loss=info_loss, event_loss=events, mod_loss=mods, node_loss=nodes,
+        instrument_loss=instrument, event_stats=event_stats)
 
 
 def self_supervised(
@@ -660,8 +932,12 @@ def self_supervised(
         print(
             guard.step,
             *(f'{name} {value.item():.5g}' for name, value in losses.items()),
-            f'(unweighted: events {synth["event_loss"].item():.4g}, '
-            f'instrument {synth["instrument_loss"].item():.4g})',
+            f'(unweighted: events {synth["event_loss"].item():.4g}, mods {synth["mod_loss"].item():.4g}, '
+            f'nodes {synth["node_loss"].item():.4g}, instrument {synth["instrument_loss"].item():.4g})',
+            'event errors:', '; '.join(
+                '{} time {time_ms:.4g} ms, channel {channels:.3g}, amplitude {amplitude:.3g}'.format(
+                    group, **{k: v.item() for k, v in stats.items()})
+                for group, stats in synth['event_stats'].items()),
             *report,
             guard.format_diagnostics())
 
@@ -714,16 +990,100 @@ def overfit_autoencoder(n_nodes: int, n_samples: int, n_layers: int, args):
         port=PORT)
 
 
+def overfit_direct(
+        n_nodes: int, n_samples: int, n_layers: int, args,
+        share_html: bool = False, share_bucket: Union[str, None] = None):
+    """
+    overfit_autoencoder without the encoder: parallel.overfit_osc's twin, for
+    splats.  The instrument's parameters and the splats' are all optimized
+    directly (see SplatController), which shows whether a problem lies in the
+    parameterization itself or in the networks on top of it.
+    """
+    model = SplatController(
+        n_layers=n_layers,
+        n_nodes=n_nodes,
+        n_samples=n_samples,
+        control_rate=H.CONTROL_RATE,
+        n_events=args.n_events,
+        n_mod_events=args.n_mod_events).to(device)
+    print(f'{describe(model)}; {model.total_params} parameters')
+
+    share_uploader = P.ShareUploader(share_bucket) if share_bucket else None
+
+    def logger_factory(collection):
+        rnd, = conjure.loggers(
+            ['random'],
+            SupportedContentType.Audio.value,
+            encode_audio,
+            collection,
+            IdentitySerializer(),
+            IdentityDeserializer())
+        return [*P.image_loggers(CONTROL_LOGGERS, collection), rnd]
+
+    def training_loop_hook(
+            iteration: int,
+            loggers: List[conjure.Conjure],
+            model: SplatController,
+            optim: Optimizer,
+            target: torch.Tensor):
+
+        *control_loggers, rnd_logger = loggers
+        with torch.no_grad():
+            splat = model.splat()
+            log_control(model, splat, control_loggers)
+            rnd, _ = model.random_forward()
+            rnd_logger(max_norm(rnd))
+            mix = model.excitation_mix().reshape(-1).tolist()
+            print(
+                splat_summary(splat), '; excitation',
+                ', '.join(f'{name} {weight:.3f}' for name, weight in zip(P.EXCITATIONS, mix)))
+
+        if iteration > 0 and iteration % P.SHARE_EXPORT_EVERY == 0:
+            P.export_share_link(model, iteration, share_uploader, SHARE_HTML_PATH if share_html else None)
+
+    def model_eval(model: SplatController, _, target: torch.Tensor):
+        recon, _forces = model.forward()
+        loss, info_loss = H.reconstruction_loss(target, recon)
+        print('info', info_loss.item())
+        return recon, loss
+
+    overfit_model(
+        n_samples=n_samples,
+        model=model,
+        loss_func=H.loss_func,
+        logger_factory=logger_factory,
+        training_loop_hook=training_loop_hook,
+        model_eval=model_eval,
+        collection=P.make_collection(f'{COLLECTION}_direct'),
+        learning_rate=P.LEARNING_RATE,
+        param_groups=model.param_groups(args.splat_lr),
+        web_components_version=P.WEB_COMPONENTS_VERSION,
+        port=PORT)
+
+
 if __name__ == '__main__':
 
     parser = ArgumentParser()
     parser.add_argument(
-        '--mode', choices=['train', 'overfit', 'self_supervised', 'self_supervised_only'], required=True)
+        '--mode', choices=['train', 'overfit', 'overfit_direct', 'self_supervised', 'self_supervised_only'],
+        required=True)
 
     # the splats
     parser.add_argument('--n-events', type=int, default=N_EVENTS, help='force events')
     parser.add_argument('--n-mod-events', type=int, default=N_MOD_EVENTS, help='tension-mod and damping-mod events (each)')
     parser.add_argument('--splat-width', type=int, default=SPLAT_WIDTH, help="the splat decoder MLP's hidden width")
+
+    # overfit_direct
+    parser.add_argument(
+        '--splat-lr', type=float, default=SPLAT_LEARNING_RATE,
+        help="overfit_direct only: the learning rate of the splats' raw parameters (see SPLAT_LEARNING_RATE)")
+    parser.add_argument(
+        '--share-html', action='store_true',
+        help=f'overfit_direct only: (over)write {SHARE_HTML_PATH} with a clickable share link each time one is exported')
+    parser.add_argument(
+        '--share-bucket', default=P.SHARE_S3_BUCKET,
+        help='overfit_direct only: the public S3 bucket each exported instrument is also uploaded to, '
+             "as in parallel.py; '' disables uploads")
 
     # passed through to parallel_hierarchical's and parallel.py's globals, as in their CLIs
     parser.add_argument(
@@ -750,14 +1110,20 @@ if __name__ == '__main__':
     parser.add_argument('--pointcloud-weight', type=float, default=P.POINTCLOUD_WEIGHT)
     parser.add_argument('--texture-weight', type=float, default=P.TEXTURE_WEIGHT)
     parser.add_argument('--param-weight', type=float, default=H.PARAM_WEIGHT)
-    parser.add_argument('--event-weight', type=float, default=H.EVENT_WEIGHT)
+    parser.add_argument(
+        '--event-weight', type=float, default=EVENT_WEIGHT,
+        help='self-supervised modes: weight, within the parameter loss, of the matched force events')
+    parser.add_argument('--mod-weight', type=float, default=MOD_WEIGHT, help='--event-weight, for the mods')
+    parser.add_argument(
+        '--node-weight', type=float, default=NODE_WEIGHT,
+        help="--event-weight, for the nodes' parameters and routers, in pitch order")
     parser.add_argument('--level-weight', type=float, default=P.LEVEL_WEIGHT)
     parser.add_argument('--relation-weight', type=float, default=P.RELATION_WEIGHT)
     parser.add_argument('--relation-pairs', choices=['local', 'random', 'all'], default=P.RELATION_PAIRS)
     parser.add_argument('--relation-k', type=int, default=P.RELATION_K)
     parser.add_argument(
         '--resume', default=None,
-        help='every mode but overfit: a checkpoint .pt (see parallel.TrainingGuard) to restore from')
+        help='every mode but overfit and overfit_direct: a checkpoint .pt (see parallel.TrainingGuard) to restore from')
 
     args = parser.parse_args()
 
@@ -772,7 +1138,9 @@ if __name__ == '__main__':
     H.BLUR = args.blur
     H.MASS_PRESERVING = args.mass_preserving
     H.PARAM_WEIGHT = args.param_weight
-    H.EVENT_WEIGHT = args.event_weight
+    EVENT_WEIGHT = args.event_weight
+    MOD_WEIGHT = args.mod_weight
+    NODE_WEIGHT = args.node_weight
     if args.loss != 'blur':
         P.LOSS = args.loss
     P.MP_DICT_PATH = args.mp_dict_path
@@ -802,3 +1170,7 @@ if __name__ == '__main__':
             args=args, resume=args.resume, real_examples=real_examples)
     elif args.mode == 'overfit':
         overfit_autoencoder(n_nodes=P.N_NODES, n_samples=H.N_SAMPLES, n_layers=H.N_LAYERS, args=args)
+    elif args.mode == 'overfit_direct':
+        overfit_direct(
+            n_nodes=P.N_NODES, n_samples=H.N_SAMPLES, n_layers=H.N_LAYERS, args=args,
+            share_html=args.share_html, share_bucket=args.share_bucket or None)

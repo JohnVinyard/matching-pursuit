@@ -414,7 +414,7 @@ function physicalRouters(n1, n2, sparsity) {
 // same position -- so all three routers are diagonal, plus a small,
 // structured bleed onto neighboring strings in the force routers (see
 // harpRouter). There's nothing random to thin out, so the sparsity slider
-// is disabled under this strategy (see syncSparsityUI).
+// is disabled under this strategy (see syncStrategyUI).
 //
 // What's random is per *instrument*, not per node: where the ladder starts
 // and how wide it spans, the modulator:carrier ratio, FM depth, the decay
@@ -598,9 +598,14 @@ function randomizeAll() {
   return params;
 }
 
-// The sparsity slider only means something for strategies with
-// off-diagonal routing to thin out (see STRATEGIES' usesSparsity).
-function syncSparsityUI() {
+// Shows the current strategy on the Randomize button and in its menu. The
+// sparsity slider only means something for strategies with off-diagonal
+// routing to thin out (see STRATEGIES' usesSparsity).
+function syncStrategyUI() {
+  const select = document.getElementById('strategySelect');
+  select.value = state.strategy;
+  document.getElementById('strategyLabel').textContent = select.selectedOptions[0].textContent;
+
   const slider = document.getElementById('sparsitySlider');
   if (!slider) return;
   const enabled = STRATEGIES[state.strategy].usesSparsity;
@@ -1195,7 +1200,7 @@ async function setupAudio() {
 }
 
 // Copies a decoded instrument's surrounding settings (decodeShareState's
-// result) into `state` and the Play tab's controls -- not its audio params,
+// result) into `state` and the menu's controls -- not its audio params,
 // which need the worklet (see ensureAudio's `loadedShare` branch and
 // applyInstrument).
 function syncControlsFromShare(share) {
@@ -1214,7 +1219,6 @@ function syncControlsFromShare(share) {
   state.modDepth = share.modDepth;
 
   byId('nodeCountSelect').value = share.n1;
-  byId('strategySelect').value = share.strategy;
   byId('excitationModeSelect').value = share.excitationMode;
   byId('excitationModeSelect').disabled = share.params.engine.type === 'resonator';
   byId('pulseRateSlider').value = share.pulseRate;
@@ -1305,7 +1309,7 @@ async function applyInstrument(instrument) {
   workletNode.port.postMessage({ type: 'setParams', params: lastParams });
   workletNode.port.postMessage({ type: 'setPulseRate', rate: state.pulseRate });
   syncExcitationModeUI();
-  syncSparsityUI();
+  syncStrategyUI();
   renderParamsPanel(lastParams);
   workletNode.parameters.get('masterGain').setValueAtTime(share.volume, audioCtx.currentTime);
   workletNode.parameters.get('modDepth').setValueAtTime(share.modDepth, audioCtx.currentTime);
@@ -1360,7 +1364,9 @@ function renderRecordButton() {
   const btn = document.getElementById('recordBtn');
   if (!btn) return;
   btn.classList.toggle('recording', !!recording);
-  btn.textContent = recording ? `Stop recording (${recording.events.length})` : 'Record';
+  // icon-only (index.html swaps the icon on .recording), so the text goes here
+  btn.setAttribute('aria-label', recording ? 'Stop recording' : 'Record');
+  btn.title = recording ? `Stop recording (${recording.events.length})` : 'Record';
 }
 
 async function startRecording() {
@@ -1602,14 +1608,14 @@ function tentWeights(x, n) {
 // may differ.
 function createPlane(elementId, getNodeCount, sendMessage, onCrossing) {
   const el = document.getElementById(elementId);
-  const pointers = new Map(); // id -> normalized x in [0, 1]
+  const pointers = new Map(); // id -> { x, level }: normalized x and pressure, both in [0, 1]
   const lastCell = new Map(); // id -> nearest node index, for onCrossing
 
   function computeWeights(n = getNodeCount()) {
     const weights = new Array(n).fill(0);
-    for (const x of pointers.values()) {
+    for (const { x, level } of pointers.values()) {
       const tent = tentWeights(x, n);
-      for (let j = 0; j < n; j++) weights[j] += tent[j];
+      for (let j = 0; j < n; j++) weights[j] += tent[j] * level;
     }
     return weights;
   }
@@ -1638,8 +1644,25 @@ function createPlane(elementId, getNodeCount, sendMessage, onCrossing) {
   // sources funnel through here, so there's exactly one path for weight
   // computation, message-sending and marker updates.
   function setPointer(id, x) {
-    pointers.set(id, x);
+    pointers.set(id, { x, level: 1 });
     checkCrossing(id, x);
+    send();
+  }
+
+  // The same for a discrete, pressure-sensitive hit (a MIDI pad). Unlike a
+  // crossing, it strikes only its own node(s), at its own level, so playing a
+  // second pad doesn't re-strike the ones still held.
+  function press(id, x, level) {
+    pointers.set(id, { x, level });
+    if (onCrossing) onCrossing(tentWeights(x, getNodeCount()).map((w) => w * level));
+    send();
+  }
+
+  // Changes how hard an already active point is pressing, without striking.
+  function setLevel(id, level) {
+    const p = pointers.get(id);
+    if (!p) return;
+    p.level = level;
     send();
   }
 
@@ -1673,6 +1696,8 @@ function createPlane(elementId, getNodeCount, sendMessage, onCrossing) {
 
   return {
     setPointer,
+    press,
+    setLevel,
     clearPointer,
     clearPointers: () => {
       pointers.clear();
@@ -2045,6 +2070,32 @@ function drawScope() {
   draw();
 }
 
+// The menu drawer, holding every control besides the planes, the tabs and the
+// header's scope view and record buttons. It stays open while adjusting controls, and closes on
+// entering a play mode.
+function wireDrawer() {
+  const menuBtn = document.getElementById('menuBtn');
+  const drawer = document.getElementById('drawer');
+  const isOpen = () => drawer.classList.contains('open');
+  const setOpen = (open) => {
+    if (open === isOpen()) return;
+    const hadFocus = drawer.contains(document.activeElement);
+    drawer.classList.toggle('open', open);
+    menuBtn.setAttribute('aria-expanded', String(open));
+    if (open) drawer.focus();
+    else if (hadFocus) menuBtn.focus();
+  };
+
+  menuBtn.addEventListener('click', () => setOpen(!isOpen()));
+  document.getElementById('drawer-scrim').addEventListener('click', () => setOpen(false));
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') setOpen(false);
+  });
+  drawer.addEventListener('click', (e) => {
+    if (e.target.closest('#enterArBtn, #enterFullscreenBtn, #enterMotionBtn')) setOpen(false);
+  });
+}
+
 function wireTabs() {
   const buttons = document.querySelectorAll('.tab-btn');
   const panels = {
@@ -2155,14 +2206,74 @@ function wireMotionMode() {
   });
 }
 
+// MIDI pad input (midi-input.js), loaded the first time it's enabled. It
+// plays the energy plane alongside every other input, so unlike the play
+// modes it's a toggle with no overlay of its own.
+const MIDI_LAYOUT_KEY = 'dho-synth:midi-layout';
+
+function wireMidiInput() {
+  const btn = document.getElementById('midiBtn');
+  const options = document.getElementById('midiOptions');
+  const layoutSelect = document.getElementById('midiLayoutSelect');
+  const status = document.getElementById('midiStatus');
+  let midiModule = null;
+  let enabled = false;
+
+  // storage can be blocked outright; the choice then just isn't remembered
+  try {
+    const saved = localStorage.getItem(MIDI_LAYOUT_KEY);
+    if ([...layoutSelect.options].some((o) => o.value === saved)) layoutSelect.value = saved;
+  } catch (err) { /* keep the default */ }
+  layoutSelect.addEventListener('change', () => {
+    try { localStorage.setItem(MIDI_LAYOUT_KEY, layoutSelect.value); } catch (err) { /* as above */ }
+  });
+
+  const onStatus = (text) => {
+    status.textContent = text;
+    status.hidden = false;
+  };
+
+  // temporary: a running log of what arrives, newest first
+  const logEl = document.getElementById('midiLog');
+  const log = (text) => {
+    const line = document.createElement('div');
+    line.textContent = `${(performance.now() / 1000).toFixed(2)} ${text}`;
+    logEl.prepend(line);
+    while (logEl.childNodes.length > 100) logEl.lastChild.remove();
+  };
+
+  btn.addEventListener('click', async () => {
+    btn.disabled = true; // while the browser asks for permission
+    try {
+      if (enabled) {
+        midiModule.stopMidi();
+        enabled = false;
+        status.hidden = true;
+      } else {
+        midiModule = midiModule || await import('./midi-input.js');
+        await midiModule.startMidi({ getLayout: () => layoutSelect.value, onStatus, log });
+        enabled = true;
+      }
+    } catch (err) {
+      onStatus(err.message);
+    }
+    btn.disabled = false;
+    btn.textContent = enabled ? 'Disable MPC MIDI input' : 'Enable MPC MIDI input';
+    options.hidden = !enabled;
+    logEl.hidden = !enabled;
+  });
+}
+
 async function wireControls() {
   wireAudioUnlock();
+  wireDrawer();
   wireTabs();
   wireSubtabs();
   wireLibrary();
   wireARMode();
   wireFullscreenMode();
   wireMotionMode();
+  wireMidiInput();
 
   const randomizeBtn = document.getElementById('randomizeBtn');
   const nodeCountSelect = document.getElementById('nodeCountSelect');
@@ -2197,10 +2308,10 @@ async function wireControls() {
     syncControlsFromShare(loadedShare);
   }
 
-  syncSparsityUI();
+  syncStrategyUI();
   strategySelect.addEventListener('change', () => {
     state.strategy = strategySelect.value;
-    syncSparsityUI();
+    syncStrategyUI();
     randomizeAll();
   });
 

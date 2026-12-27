@@ -1,5 +1,5 @@
 from os import PathLike
-from typing import Callable, List, Tuple
+from typing import Callable, Iterable, List, Tuple
 
 from torch import nn
 import torch
@@ -53,10 +53,15 @@ def overfit_model(
         device=device,
         web_components_version='0.0.101',
         port: int = 9999,
-        collection: Collection = None):
+        collection: Collection = None,
+        param_groups: Iterable[dict] = None):
     """
     Results are logged to `collection`, or, if it's not given, to an
     LmdbCollection at `collection_name`.
+
+    param_groups: Adam's parameter groups, for learning rates that differ
+    within the model; `learning_rate` applies to any group without its own
+    `lr`.  All of the model's parameters, in one group, if not given.
     """
     if collection is None and collection_name is None:
         raise ValueError('one of collection or collection_name is required')
@@ -64,7 +69,7 @@ def overfit_model(
     target = get_one_audio_segment(n_samples).to(device)
 
     model = model.to(device)
-    optimizer = Adam(model.parameters(), lr=learning_rate)
+    optimizer = Adam(model.parameters() if param_groups is None else param_groups, lr=learning_rate)
     if collection is None:
         collection = conjure.LmdbCollection(path=collection_name)
 
