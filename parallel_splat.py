@@ -65,8 +65,9 @@ SplatDecoder.  Everything is imported, so it can't drift; the module-level
 switches of both are set from this script's CLI.
 
 The `random` monitor drives the estimated instrument with a few random
-strikes instead of the decoded events (parallel_hierarchical's), rendered
-by this script's renderer, with the decoded mods.
+gaussians, drawn as the self-supervised modes' known forces are (see
+SplatRenderer.random_forces), instead of the decoded events, with the
+decoded mods.
 
 --mode overfit_direct leaves the encoder, decoder MLP and hypernetworks out,
 as parallel.py's does: every event's raw parameters, and the instrument's
@@ -77,8 +78,9 @@ The self-supervised modes mirror parallel_hierarchical's, but compare the
 known and decoded events, forces and mods alike, as point clouds (event_cloud_loss): paired
 one-to-one by the Hungarian algorithm, then compared by time centre, channel
 centre, spreads and amplitude.  The known events are splats too, at random
-continuous positions on both axes: strikes, as narrow as splats get, for the
-forces, and a range of widths for the mods (random_synthetic_splats).
+continuous positions on both axes, and over a range of widths on both, from
+strikes, as narrow as splats get, to slow pushes and bends many frames long
+(random_synthetic_splats).
 
 For a channel centre to be recoverable from audio, the channel axis has to
 mean something, so the known instruments' nodes are sorted by pitch
@@ -149,7 +151,15 @@ INIT_FORCE = 0.05
 # softplus only reaches where its gradient vanishes
 INIT_DAMP_MOD = 0.05
 
-# the self-supervised modes' known mods, for each of tension and damping: how
+# the self-supervised modes' known forces: the ranges their spreads are drawn
+# from, log-uniformly: in samples, from a strike to the mods' longest, and in
+# channels, as the mods'.  With unit area, the wider a force the quieter:
+# through the noise and bow excitations, a node's level is within ~3 dB of a
+# strike's up to a spread of 256 samples, and ~16 dB below it at 8192.
+# Through the impulse excitation it's gone (-22 dB) by 16
+SYNTHETIC_FORCE_TIME_SPREAD = (MIN_TIME_SPREAD, 16. * H.CONTROL_RATE)
+SYNTHETIC_FORCE_CHANNEL_SPREAD = (MIN_CHANNEL_SPREAD, 2.)
+# the known mods, for each of tension and damping: how
 # many events (at most --n-mod-events), and the ranges their spreads are drawn
 # from, log-uniformly: in frames, and in channels.  Amplitudes are drawn as
 # the forces' are, from H.SYNTHETIC_EVENT_AMPLITUDE, and tension bends go up
@@ -383,25 +393,21 @@ class SplatRenderer(nn.Module):
             events=dict(force=force_ev, tension=tension_ev, damp=damp_ev),
             event_forces=self.event_weights(force_ev))
 
-    def random_strikes(self, event_forces: torch.Tensor, n_events: int = None) -> torch.Tensor:
+    def random_forces(self, event_forces: torch.Tensor, n_events: int = None) -> torch.Tensor:
         """
-        an audio-rate force plane of n_events random strikes (random
-        H.RANDOM_N_EVENTS when None), the narrowest force events there are:
-        each at a random position, on one random channel, as hard as
+        an audio-rate force plane of n_events random gaussians (random
+        H.RANDOM_N_EVENTS when None), placed and shaped as the
+        self-supervised modes' known forces are: each as hard as
         event_forces' (batch, events, n_channels) peak, per example, times a
         random factor in H.RANDOM_EVENT_AMPLITUDE
         """
-        batch, _, n_channels = event_forces.shape
-        dev = event_forces.device
         n_events = n_events or randint(*H.RANDOM_N_EVENTS)
-
-        scale = event_forces.reshape(batch, -1).amax(dim=-1)            # (batch,)
-        positions = torch.rand(batch, n_events, device=dev)
-        channels = torch.randint(0, n_channels, (batch, n_events), device=dev)
-        amps = F.one_hot(channels, n_channels).to(scale.dtype) \
-            * torch.empty(batch, n_events, 1, device=dev).uniform_(*H.RANDOM_EVENT_AMPLITUDE) \
-            * scale[:, None, None]
-        return self.render_forces(positions, torch.full_like(positions, MIN_TIME_SPREAD), amps)
+        ev = random_synthetic_splats(
+            event_forces.shape[0], n_events, (n_events, n_events),
+            SYNTHETIC_FORCE_TIME_SPREAD, SYNTHETIC_FORCE_CHANNEL_SPREAD,
+            amplitude_range=H.RANDOM_EVENT_AMPLITUDE)
+        ev['amplitude'] = ev['amplitude'] * event_forces.amax(dim=(1, 2))[:, None]
+        return self.force_plane(ev)
 
 
 class SplatDecoder(SplatRenderer):
@@ -520,12 +526,12 @@ class SplatInstrumentAutoencoder(H.HierarchicalInstrumentAutoencoder):
 
     def random_forward(self, x: torch.Tensor, n_events: int = None) -> torch.Tensor:
         """
-        the instrument estimated from x, driven by n_events random strikes
-        (see SplatRenderer.random_strikes) instead of its decoded force
+        the instrument estimated from x, driven by n_events random
+        gaussians (see SplatRenderer.random_forces) instead of its decoded force
         events, with its decoded mods
         """
         est = self.estimate_params(x)
-        return self.synthesize(est, forces=self.splat.random_strikes(est['event_forces'], n_events))
+        return self.synthesize(est, forces=self.splat.random_forces(est['event_forces'], n_events))
 
 
 class SplatController(P.LayerController):
@@ -590,8 +596,8 @@ class SplatController(P.LayerController):
         return self.event_forces().max().item()
 
     def random_forward(self, sum_output: bool = True, n_events: int = None) -> Tuple[torch.Tensor, torch.Tensor]:
-        """driven by random strikes instead of its own force events, with its own mods"""
-        return self.forward(sum_output=sum_output, forces=self.splat.random_strikes(self.event_forces(), n_events))
+        """driven by random gaussians instead of its own force events, with its own mods"""
+        return self.forward(sum_output=sum_output, forces=self.splat.random_forces(self.event_forces(), n_events))
 
 
 def splat_summary(est: dict) -> str:
@@ -703,12 +709,13 @@ def train_ae(batch_size: int, n_nodes: int, n_samples: int, n_layers: int, args,
 
 def random_synthetic_splats(
         batch_size: int, max_events: int, n_events: Tuple[int, int],
-        time_spread: Tuple[float, float], channel_spread: Tuple[float, float], signed: bool = False) -> dict:
+        time_spread: Tuple[float, float], channel_spread: Tuple[float, float], signed: bool = False,
+        amplitude_range: Tuple[float, float] = H.SYNTHETIC_EVENT_AMPLITUDE) -> dict:
     """
     known events, as SplatRenderer.squash lays them out: a random number of
     them in the n_events range, but never more than max_events, the number
     the decoder has.  Centres are uniform over both axes, spreads
-    log-uniform in their ranges, and amplitudes H.SYNTHETIC_EVENT_AMPLITUDE,
+    log-uniform in their ranges, and amplitudes uniform in amplitude_range,
     of random sign if `signed`.
     """
     lo, hi = n_events
@@ -717,7 +724,7 @@ def random_synthetic_splats(
     def log_uniform(lo: float, hi: float) -> torch.Tensor:
         return lo * (hi / lo) ** torch.rand(shape, device=device)
 
-    amplitude = torch.empty(shape, device=device).uniform_(*H.SYNTHETIC_EVENT_AMPLITUDE)
+    amplitude = torch.empty(shape, device=device).uniform_(*amplitude_range)
     if signed:
         amplitude = torch.where(torch.rand(shape, device=device) < 0.5, -amplitude, amplitude)
     return dict(
@@ -738,11 +745,11 @@ def make_synthetic_example(model: SplatInstrumentAutoencoder, batch_size: int) -
     parallel.make_synthetic_example, driven by known force and mod splats, on
     an instrument whose nodes are sorted by pitch
     """
-    strike = (MIN_TIME_SPREAD, MIN_TIME_SPREAD), (MIN_CHANNEL_SPREAD, MIN_CHANNEL_SPREAD)
+    push = SYNTHETIC_FORCE_TIME_SPREAD, SYNTHETIC_FORCE_CHANNEL_SPREAD
     gesture = SYNTHETIC_MOD_TIME_SPREAD, SYNTHETIC_MOD_CHANNEL_SPREAD
     n_mods = model.splat.n_mod_events
     events = [
-        random_synthetic_splats(batch_size, model.splat.n_events, H.SYNTHETIC_N_EVENTS, *strike),
+        random_synthetic_splats(batch_size, model.splat.n_events, H.SYNTHETIC_N_EVENTS, *push),
         random_synthetic_splats(batch_size, n_mods, SYNTHETIC_N_MOD_EVENTS, *gesture, signed=True),
         random_synthetic_splats(batch_size, n_mods, SYNTHETIC_N_MOD_EVENTS, *gesture)]
     planes = model.splat.render_events(*events)
@@ -795,12 +802,15 @@ def event_cloud_loss(known: dict, est: dict, n_time: int, n_channels: int) -> Tu
     loss = torch.gather(saving, 2, pairs[..., None]).sum() + est_amp.abs().sum()
 
     with torch.no_grad():
-        def error(key: str) -> torch.Tensor:
-            return torch.abs(known[key] - torch.gather(est[key], 1, pairs)).median()
+        def error(key: str, scale=lambda x: x) -> torch.Tensor:
+            return torch.abs(scale(known[key]) - scale(torch.gather(est[key], 1, pairs))).median()
 
         stats = dict(
             time=error('time_center'),
             channels=error('channel_center') * (n_channels - 1),
+            # in octaves: 1 is twice or half as wide
+            time_spread=error('time_spread', torch.log2),
+            channel_spread=error('channel_spread', torch.log2),
             amplitude=error('amplitude'))
     return loss, stats
 
@@ -836,7 +846,9 @@ def synthetic_example_loss(
         example['known_damp_mod'], est['damp_mod'],
         example['known_params'], est['params_list'],
         example['known_rooms'], est['rooms'],
-        example['known_wet_dry'], est['wet_dry'])
+        example['known_wet_dry'], est['wet_dry'],
+        # node_param_loss covers these, and they'd resist it
+        node_terms=NODE_WEIGHT <= 0)
     param_loss = H.PARAM_WEIGHT * (
         EVENT_WEIGHT * events + MOD_WEIGHT * mods + NODE_WEIGHT * nodes + instrument)
     return recon_loss, param_loss, dict(
@@ -935,7 +947,8 @@ def self_supervised(
             f'(unweighted: events {synth["event_loss"].item():.4g}, mods {synth["mod_loss"].item():.4g}, '
             f'nodes {synth["node_loss"].item():.4g}, instrument {synth["instrument_loss"].item():.4g})',
             'event errors:', '; '.join(
-                '{} time {time_ms:.4g} ms, channel {channels:.3g}, amplitude {amplitude:.3g}'.format(
+                '{} time {time_ms:.4g} ms, channel {channels:.3g}, '
+                'spread {time_spread:.3g} x {channel_spread:.3g} oct, amplitude {amplitude:.3g}'.format(
                     group, **{k: v.item() for k, v in stats.items()})
                 for group, stats in synth['event_stats'].items()),
             *report,
@@ -1115,6 +1128,10 @@ if __name__ == '__main__':
         help='self-supervised modes: weight, within the parameter loss, of the matched force events')
     parser.add_argument('--mod-weight', type=float, default=MOD_WEIGHT, help='--event-weight, for the mods')
     parser.add_argument(
+        '--spread-weight', type=float, default=SPREAD_WEIGHT,
+        help='self-supervised modes: weight, within the event losses (forces and mods), of the errors in '
+             "events' widths (see SPREAD_WEIGHT)")
+    parser.add_argument(
         '--node-weight', type=float, default=NODE_WEIGHT,
         help="--event-weight, for the nodes' parameters and routers, in pitch order")
     parser.add_argument('--level-weight', type=float, default=P.LEVEL_WEIGHT)
@@ -1140,6 +1157,7 @@ if __name__ == '__main__':
     H.PARAM_WEIGHT = args.param_weight
     EVENT_WEIGHT = args.event_weight
     MOD_WEIGHT = args.mod_weight
+    SPREAD_WEIGHT = args.spread_weight
     NODE_WEIGHT = args.node_weight
     if args.loss != 'blur':
         P.LOSS = args.loss

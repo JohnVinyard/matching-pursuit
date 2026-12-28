@@ -11,7 +11,7 @@ and no hypernetwork: the state *is* the full set of parameters
 distributions the self-supervised modes' synthetic instruments use (see
 `parallel.SYNTHETIC_*_RANGE`).  At every step a transformer sees the target,
 the current rendering, and the residual (target - rendering), along with the
-parameters, and outputs a delta for every parameter.
+parameters, and outputs a delta for every parameter but the overall level.
 
 State, all of it kept unconstrained, so a delta is just added and a zero
 delta is exactly the identity (see BOUNDS for the clamps that keep it
@@ -30,13 +30,17 @@ finite):
         bow                     log10 bow tension
         rooms                   room weights (through ste_relu)
         wetdry                  the (dry, wet) mix
-        level                   log10 of an overall gain, set at the start so
-                                the random instrument's peak is 1, as the
-                                (max-normed) targets' are
+        level                   log10 of an overall gain.  Not refined, but
+                                solved for: after every step it's set so the
+                                rendering is as loud as the target (see
+                                match_level)
     performance, per node, per control frame:
         forces                  through ste_relu
-        tmod, dmod              tension and damping modulation, in units of
-                                TENSION_MOD_SCALE / DAMP_MOD_SCALE
+        tmod                    tension modulation, in units of
+                                TENSION_MOD_SCALE
+        dmod                    damping modulation, through ste_relu, in
+                                units of DAMP_MOD_SCALE, which is negative:
+                                it can only make decays faster
 
 One step:
 
@@ -58,27 +62,43 @@ One step:
        signals' from bilinear products of channel tokens with frame tokens.
        Every head's last layer starts at zero, so the untrained model is the
        identity.
+    4. The new state is rendered, and its level set so the rendering's total
+       STFT magnitude is the target's.
 
 Loss: after each step, parallel.py's `patch_stft` loss between the target
-and the new rendering: the STFT L1 (`dense_loss`) plus --patch-weight times
-the mel patch loss.  As in jax_refine, steps are trained greedily: the state
-isn't differentiated through from one step to the next, so each step is
+and the new, level-matched rendering, backpropagated through the matching:
+the STFT L1 (`dense_loss`) plus --patch-weight times the mel patch loss, which
+compares local spectral shape.  Without it, the easiest way to a lower loss is to go silent, which
+beats any audible but wrong guess; with it, playing quieter changes nothing.
+As in jax_refine, steps are trained greedily: the state isn't differentiated through from one step to the next, so each step is
 rewarded only for how close it gets from where it started.  Each batch
 starts from a fresh random instrument, runs a random number (0 to
 --max-warmup) of steps without gradients, so later states are trained too,
 then --grad-steps steps with.  Only the refiner is trained: the synth has no
 parameters of its own.
 
+In --mode self_supervised_only, the targets are themselves rendered from
+random states, so what each step should arrive at is known, and it's also
+rewarded for getting the state there: parallel.py's losses between known and
+estimated parameters and control signals (instrument_param_loss,
+control_gram_loss and matched_param_loss, which find which node and control
+channel is which), times --param-weight.  The noise excitation is the same in
+every rendering, so the right state reproduces its target exactly.
+
 Monitored with conjure: the target ('orig') and the rendering after the last
 training step ('recon'); and, every --eval-every iterations, a fresh random
 start ('noise') refined for --eval-steps steps ('refined'), its residual
 ('residual') and forces ('forces'), with the relative STFT error along the
-way printed, to see whether it keeps improving and settles.
+way printed, to see whether it keeps improving and settles.  All audio is
+peak-normalized for logging, so it's audible whatever its level; the printed
+STFT norms are what show a silent guess (see norm_report).  With known
+states, so are the parameter losses, and the refined and known control
+signals are logged ('known-forces', 'est-forces', etc.).
 """
 import math
 from argparse import ArgumentParser
 from random import randint
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 import torch
@@ -135,8 +155,10 @@ BOUNDS = dict(
     wetdry=(-4., 4.),
     level=(-6., 6.),
     forces=(-1., 4.),
-    tmod=(-100., 100.),
-    dmod=(-100., 100.),
+    # +- ~10 semitones, and a one-frame mute, whatever the node's decay;
+    # random_state draws both from 0.1 to 1
+    tmod=(-5., 5.),
+    dmod=(-1., 4.),
 )
 
 # centers subtracted from log10 tension / bow tension before they're fed to
@@ -148,7 +170,18 @@ TENSION_CENTER = sum(TENSION_EXPONENT_RANGE) / 2
 # doesn't change its sound either (and a zero delta is exactly the identity)
 NOISE_SEED = 1234
 
+# self_supervised_only: the default weight on the parameter losses, relative to
+# the reconstruction loss.  Unweighted, their gradients into the transformer's
+# blocks have a norm of ~30-70 together, vs. the reconstruction's ~0.6-1.4e6
+# (measured 11 and 36 steps in), so this leaves them ~2-9x smaller than it
+PARAM_WEIGHT = 5000.
+
 State = Dict[str, torch.Tensor]
+
+
+def stft_norm(x: torch.Tensor) -> torch.Tensor:
+    """(batch, 1, n_samples) -> (batch,): the total STFT magnitude, as dense_loss measures it"""
+    return stft(x, 2048, 256, pad=False).flatten(1).sum(-1)
 
 
 def detach_state(state: State) -> State:
@@ -292,7 +325,8 @@ class InstrumentRefiner(nn.Module):
         # outputs
         self.to_node = Head(dim, 4 + self.n_taps + 2)
         self.to_layer = Head(dim, 1)
-        self.to_global = Head(dim, len(EXCITATIONS) + 1 + self.n_rooms + 2 + 1)
+        # excitation, bow, rooms, wetdry (the level is solved for)
+        self.to_global = Head(dim, len(EXCITATIONS) + 1 + self.n_rooms + 2)
         self.to_frouter = Bilinear(dim, rank)
         self.to_trouter = Bilinear(dim, rank)
         self.to_control = Bilinear(dim, rank, n_out=3)
@@ -357,7 +391,8 @@ class InstrumentRefiner(nn.Module):
             torch.manual_seed(NOISE_SEED)
             return self._render(state)
 
-    def _render(self, state: State) -> torch.Tensor:
+    def instrument(self, state: State) -> List[InstrumentDefinitionTensors]:
+        """the state's instrument, one InstrumentDefinitionTensors per layer, as parallel's synth takes it"""
         excitation_mix = resolve_excitation_mix(torch.softmax(state['excitation'], dim=-1))[:, None, :]
         bow_tension = compute_tension(
             soft_ceiling(state['bow'], tension_ceiling(self.dt, nyquist_fraction=1.)))[:, None, None]
@@ -377,18 +412,56 @@ class InstrumentRefiner(nn.Module):
                 output_gain=10 ** state['ogain'][:, l, None],
                 excitation_mix=excitation_mix,
                 bow_tension=bow_tension))
+        return params
 
-        audio = synthesize_known_signal(
-            hyper=self.hyper,
+    def controls(self, state: State) -> Dict[str, torch.Tensor]:
+        """the state's performance, as parallel's synth takes it"""
+        return dict(
             cs=ste_relu(state['forces'], STE_SLOPE),
             tension_mod=state['tmod'] * TENSION_MOD_SCALE,
-            damp_mod=state['dmod'] * DAMP_MOD_SCALE,
-            params_list=params,
+            damp_mod=ste_relu(state['dmod'], STE_SLOPE) * DAMP_MOD_SCALE)
+
+    def _render(self, state: State) -> torch.Tensor:
+        audio = synthesize_known_signal(
+            hyper=self.hyper,
+            **self.controls(state),
+            params_list=self.instrument(state),
             rooms=ste_relu(state['rooms'], STE_SLOPE),
             wet_dry_mix=state['wetdry'],
             verb=self.verb,
             device=state['level'].device)
         return audio * 10 ** state['level'][:, None, None]
+
+    def match_level(self, state: State, audio: torch.Tensor, target: torch.Tensor) -> Tuple[State, torch.Tensor]:
+        """
+        Set the state's level so its rendering (`audio`) has the target's STFT
+        norm.  Differentiable, so the loss is blind to the rendering's overall
+        gain, whichever parameters set it.  The level stays within BOUNDS, so
+        a rendering that's silent, or all but, stays that way.
+        """
+        gain = torch.log10(stft_norm(target) + 1e-8) - torch.log10(stft_norm(audio) + 1e-8)
+        level = (state['level'] + gain).clamp(*BOUNDS['level'])
+        return {**state, 'level': level}, audio * 10 ** (level - state['level'])[:, None, None]
+
+    def param_losses(self, known: State, est: State) -> Dict[str, torch.Tensor]:
+        """
+        parallel.synthetic_example_loss's parameter terms, between two states,
+        summed over the batch
+        """
+        k, e = self.controls(known), self.controls(est)
+        mods = k['tension_mod'], e['tension_mod'], k['damp_mod'], e['damp_mod']
+        params = self.instrument(known), self.instrument(est)
+        rooms = [ste_relu(s['rooms'], STE_SLOPE) for s in (known, est)]
+        # the level is one more factor on the (linear) wet/dry mix, as in
+        # parallel.normalize_synthetic
+        wet_dry = [s['wetdry'] * 10 ** s['level'][:, None] for s in (known, est)]
+        return dict(
+            instr=parallel.instrument_param_loss(
+                k['cs'], e['cs'], *mods, *params, *rooms, *wet_dry,
+                # matching covers these, and they'd resist it
+                node_terms=parallel.MATCH_NODE_WEIGHT <= 0),
+            gram=parallel.control_gram_loss(k['cs'], e['cs'], *mods),
+            match=parallel.matched_param_loss(k['cs'], e['cs'], *mods, *params))
 
     # --- the network -------------------------------------------------------
 
@@ -400,7 +473,7 @@ class InstrumentRefiner(nn.Module):
         """
         state: the current (raw) state, audio: its rendering, target: the
         target, each (batch, 1, n_samples).  Returns a delta for every entry
-        of the state, the same shapes.
+        of the state but the level, the same shapes.
         """
         B, N, L = target.shape[0], self.n_nodes, self.n_layers
 
@@ -414,8 +487,8 @@ class InstrumentRefiner(nn.Module):
 
         channels = torch.cat([
             ste_relu(state['forces'], STE_SLOPE),
-            state['tmod'] / BOUNDS['tmod'][1],
-            state['dmod'] / BOUNDS['dmod'][1]], dim=-1)
+            state['tmod'],
+            ste_relu(state['dmod'], STE_SLOPE)], dim=-1)
         x_channels = self.channel_in(channels) + self.channel_pos
 
         eye = torch.eye(N, device=target.device)
@@ -459,7 +532,6 @@ class InstrumentRefiner(nn.Module):
         bow = g[:, n_exc]
         rooms = g[:, n_exc + 1:n_exc + 1 + self.n_rooms]
         wetdry = g[:, n_exc + 1 + self.n_rooms:n_exc + 3 + self.n_rooms]
-        level = g[:, -1]
 
         # routers: [c, d] is the weight from source c to node d
         h_nodes = h_nodes.view(B, L, N, -1)
@@ -476,31 +548,53 @@ class InstrumentRefiner(nn.Module):
             mass=mass, tension=tension, damping=damping, gain=gain, taps=taps, fmix=fmix,
             frouter=frouter, trouter=trouter,
             ogain=self.to_layer(h_layers)[..., 0],
-            excitation=excitation, bow=bow, rooms=rooms, wetdry=wetdry, level=level,
+            excitation=excitation, bow=bow, rooms=rooms, wetdry=wetdry,
             forces=forces, tmod=tmod, dmod=dmod)
 
     def step(self, state: State, audio: torch.Tensor, target: torch.Tensor) -> Tuple[State, torch.Tensor, State]:
-        """One refinement step: (new state, its rendering, the deltas)"""
+        """One refinement step: (new state, its level-matched rendering, the deltas)"""
         d = self.deltas(state, audio, target)
-        new_state = clamp_state({k: state[k] + d[k] for k in state})
-        return new_state, self.render(new_state), d
+        new_state = clamp_state({k: v + d[k] if k in d else v for k, v in state.items()})
+        new_state, new_audio = self.match_level(new_state, self.render(new_state), target)
+        return new_state, new_audio, d
 
 
 # ---------------------------------------------------------------------------
 # training
 
-def recon_loss(target: torch.Tensor, recon: torch.Tensor, patch_weight: float) -> torch.Tensor:
-    """parallel's --loss patch_stft"""
+def recon_loss(target: torch.Tensor, recon: torch.Tensor, patch_weight: float) -> Tuple[torch.Tensor, float]:
+    """parallel's --loss patch_stft, and the (unweighted) patch loss on its own, for printing"""
+    loss = dense_loss(target, recon)
+    if patch_weight == 0:
+        return loss, 0.
     patch, _ = patch_loss()(target, recon)
-    return dense_loss(target, recon) + patch_weight * target.shape[0] * patch
+    return loss + patch_weight * target.shape[0] * patch, patch.item()
 
 
 @torch.no_grad()
 def relative_error(target: torch.Tensor, recon: torch.Tensor) -> torch.Tensor:
-    """the STFT L1 relative to the target's L1, (batch,): 1 for silence"""
+    """
+    the STFT L1 relative to the target's L1, (batch,): 1 for silence, and, as
+    levels are matched, up to 2 for a wrong guess
+    """
     t = stft(target, 2048, 256, pad=False)
     r = stft(recon, 2048, 256, pad=False)
     return (t - r).abs().flatten(1).sum(-1) / (t.abs().flatten(1).sum(-1) + 1e-8)
+
+
+@torch.no_grad()
+def norm_report(target: torch.Tensor, audio: torch.Tensor, state: State, start_level: torch.Tensor) -> str:
+    """
+    The STFT norms (batch means) of the target and the refined rendering, and
+    of the latter as it'd be at `start_level`, the level that matched the
+    random start to the target.  Level matching hides an instrument that's
+    fading; the last number doesn't.  `refined` itself only falls short of the
+    target when there's too little left to match.
+    """
+    refined = stft_norm(audio)
+    unmatched = refined * 10 ** (start_level - state['level'])
+    return (f'stft norm target {stft_norm(target).mean().item():.4g} refined {refined.mean().item():.4g} '
+            f'(at start level {unmatched.mean().item():.4g})')
 
 
 def delta_penalty(d: State) -> torch.Tensor:
@@ -513,16 +607,19 @@ def delta_sizes(d: State) -> Dict[str, float]:
     groups = dict(
         instr=['mass', 'tension', 'damping', 'gain', 'taps', 'fmix', 'frouter', 'trouter', 'ogain',
                'excitation', 'bow', 'rooms', 'wetdry'],
-        level=['level'],
         perf=['forces', 'tmod', 'dmod'])
     return {
         name: float(torch.stack([d[k].abs().mean() for k in keys]).mean())
         for name, keys in groups.items()}
 
 
+# parallel.py's module-level weights on the terms of param_losses
+PARAM_LOSS_WEIGHTS = ('FORCE_WEIGHT', 'GRAM_WEIGHT', 'MOD_GRAM_WEIGHT', 'MATCH_SIGNAL_WEIGHT', 'MATCH_NODE_WEIGHT')
+
+
 def build_parser() -> ArgumentParser:
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument('--mode', choices=['train', 'overfit'], required=True)
+    parser.add_argument('--mode', choices=['train', 'overfit', 'self_supervised_only'], required=True)
     parser.add_argument('--batch-size', type=int, default=2, help='ignored in overfit mode')
     parser.add_argument('--n-samples', type=int, default=2 ** 17)
     parser.add_argument('--n-nodes', type=int, default=parallel.N_NODES)
@@ -538,7 +635,15 @@ def build_parser() -> ArgumentParser:
     parser.add_argument('--window', type=int, default=2048, help="the network's input spectrogram window")
 
     parser.add_argument('--patch-weight', type=float, default=parallel.PATCH_WEIGHT,
-                        help='weight of the mel patch loss, relative to the STFT L1 (see parallel.PATCH_WEIGHT)')
+                        help='weight of the mel patch loss, relative to the STFT L1 (see parallel.PATCH_WEIGHT); '
+                             '0 disables it')
+    parser.add_argument('--param-weight', type=float, default=PARAM_WEIGHT,
+                        help='self_supervised_only: weight of the losses between the known and refined states, '
+                             'relative to the reconstruction loss (see PARAM_WEIGHT)')
+    # the balance among those losses: parallel.py's own flags and defaults
+    for name in PARAM_LOSS_WEIGHTS:
+        parser.add_argument(f'--{name.lower().replace("_", "-")}', type=float, default=getattr(parallel, name),
+                            help=f'self_supervised_only: see parallel.{name}')
     parser.add_argument('--grad-steps', type=int, default=2, help='refinement steps trained per batch')
     parser.add_argument('--max-warmup', type=int, default=8,
                         help='at most this many refinement steps (uniformly 0..this) are run without '
@@ -559,7 +664,12 @@ def build_parser() -> ArgumentParser:
     return parser
 
 
-def batches(mode: str, batch_size: int, n_samples: int):
+def batches(mode: str, batch_size: int, n_samples: int, model: InstrumentRefiner):
+    """(targets, the states they were rendered from, or None for real audio)"""
+    while mode == 'self_supervised_only':
+        known, target = model.random_state(batch_size)
+        yield target, known
+
     stream = iter(AudioIterator(
         batch_size=1 if mode == 'overfit' else batch_size,
         n_samples=n_samples,
@@ -568,9 +678,9 @@ def batches(mode: str, batch_size: int, n_samples: int):
     if mode == 'overfit':
         batch = next(stream).view(-1, 1, n_samples).to(device)
         while True:
-            yield batch
+            yield batch, None
     for batch in stream:
-        yield batch.view(-1, 1, n_samples).to(device)
+        yield batch.view(-1, 1, n_samples).to(device), None
 
 
 def main():
@@ -584,6 +694,9 @@ def main():
     # parallel's functions read these module globals
     parallel.USE_REVERB = not args.no_reverb
     parallel.FIXED_EXCITATION = args.excitation
+    for name in PARAM_LOSS_WEIGHTS:
+        setattr(parallel, name, getattr(args, name.lower()))
+    self_supervised = args.mode == 'self_supervised_only'
 
     model = InstrumentRefiner(
         n_samples=args.n_samples,
@@ -604,14 +717,16 @@ def main():
         ['orig', 'recon', 'noise', 'refined', 'residual'], 'audio/wav', encode_audio, collection)
     orig_audio, recon_audio, noise_audio, refined_audio, residual_audio = audio_loggers
     forces_logger, = image_loggers(['forces'], collection)
-    serve_conjure([*audio_loggers, forces_logger], port=args.port, n_workers=1,
+    known_loggers = image_loggers(parallel.SYNTHETIC_CONTROL_LOGGERS, collection) if self_supervised else []
+    serve_conjure([*audio_loggers, forces_logger, *known_loggers], port=args.port, n_workers=1,
                   web_components_version=parallel.WEB_COMPONENTS_VERSION)
 
-    for i, target in enumerate(batches(args.mode, args.batch_size, args.n_samples)):
+    for i, (target, known) in enumerate(batches(args.mode, args.batch_size, args.n_samples, model)):
         # a random start, then some steps without gradients
         n_warmup = randint(0, args.max_warmup)
         with torch.no_grad():
-            state, audio = model.random_state(target.shape[0])
+            state, audio = model.match_level(*model.random_state(target.shape[0]), target)
+            start_level = state['level']
             for _ in range(n_warmup):
                 state, audio, _ = model.step(state, audio, target)
         start_error = relative_error(target, audio).mean().item()
@@ -619,10 +734,13 @@ def main():
         # greedy steps: each one's graph is independent (the state between
         # them is detached), so each is backpropagated on its own
         optim.zero_grad()
-        total, errors, finite = 0., [], True
+        total, errors, params, finite = 0., [], {}, True
         for _ in range(args.grad_steps):
             new_state, new_audio, d = model.step(state, audio, target)
-            loss = recon_loss(target, new_audio, args.patch_weight)
+            loss, patch = recon_loss(target, new_audio, args.patch_weight)
+            if known is not None:
+                params = model.param_losses(known, new_state)
+                loss = loss + args.param_weight * sum(params.values())
             if args.delta_coeff > 0:
                 loss = loss + args.delta_coeff * delta_penalty(d)
             if not torch.isfinite(loss):
@@ -649,7 +767,10 @@ def main():
         print(
             f'{i} loss {total:.1f}  warmup {n_warmup}  error {start_error:.3f} -> '
             + ' -> '.join(f'{e:.3f}' for e in errors)
-            + '  |d| ' + ' '.join(f'{k} {v:.4f}' for k, v in sizes.items()))
+            + f'  patch {patch:.3f}'
+            + ''.join(f'  {k} {v.item() / target.shape[0]:.4g}' for k, v in params.items())
+            + '  |d| ' + ' '.join(f'{k} {v:.4f}' for k, v in sizes.items())
+            + '  ' + norm_report(target, audio, state, start_level))
 
         if args.save_path and i > 0 and i % args.save_every == 0:
             torch.save(model.state_dict(), args.save_path)
@@ -657,19 +778,32 @@ def main():
         if i % args.eval_every == 0:
             with torch.no_grad():
                 t = target[:1]
-                state, audio = model.random_state(1)
+                state, audio = model.match_level(*model.random_state(1), t)
+                start_level = state['level']
                 noise_audio(max_norm(audio[0]))
                 history = [relative_error(t, audio).item()]
+                known_one = None if known is None else {k: v[:1] for k, v in known.items()}
+                param_history = [] if known is None else [model.param_losses(known_one, state)]
                 for _ in range(args.eval_steps):
                     state, audio, d = model.step(state, audio, t)
                     history.append(relative_error(t, audio).item())
+                if known is not None:
+                    param_history.append(model.param_losses(known_one, state))
+                    parallel.log_synthetic_control(
+                        known_loggers,
+                        {f'known_{k}': v for k, v in model.controls(known_one).items()},
+                        {f'est_{k}': v for k, v in model.controls(state).items()})
                 refined_audio(max_norm(audio[0]))
                 residual_audio(max_norm((t - audio)[0]))
                 forces_logger(control_image(ste_relu(state['forces'], STE_SLOPE)))
             shown = sorted({0, 1, 2, 4, 8, 16, args.eval_steps} & set(range(args.eval_steps + 1)))
             print(
                 '  eval: ' + ' '.join(f'[{s}] {history[s]:.3f}' for s in shown)
-                + '  last |d| ' + ' '.join(f'{k} {v:.4f}' for k, v in delta_sizes(d).items()))
+                + ''.join(
+                    f'  {k} {param_history[0][k].item():.4g} -> {param_history[-1][k].item():.4g}'
+                    for k in (param_history[0] if param_history else {}))
+                + '  last |d| ' + ' '.join(f'{k} {v:.4f}' for k, v in delta_sizes(d).items())
+                + '  ' + norm_report(t, audio, state, start_level))
 
 
 if __name__ == '__main__':

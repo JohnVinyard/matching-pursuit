@@ -3109,7 +3109,8 @@ def instrument_param_loss(
         known_params: List[InstrumentDefinitionTensors],
         est_params: List[InstrumentDefinitionTensors],
         known_rooms: torch.Tensor, est_rooms: torch.Tensor,
-        known_wet_dry: torch.Tensor, est_wet_dry: torch.Tensor) -> torch.Tensor:
+        known_wet_dry: torch.Tensor, est_wet_dry: torch.Tensor,
+        node_terms: bool = True) -> torch.Tensor:
     """
     Compares estimated vs. known parameters/control signals for
     self_supervised's synthetic examples.
@@ -3158,6 +3159,12 @@ def instrument_param_loss(
     The forces term is weighted by FORCE_WEIGHT.  known_cs and est_cs may
     both be None, to leave the forces out
     (parallel_hierarchical.py compares its events itself).
+
+    node_terms=False leaves out the sorted fields and the routers' singular
+    values, for use with matched_param_loss, which covers the same
+    parameters.  The two can work against each other: once the right values
+    are there but on the wrong nodes, the sorted terms are already at 0, and
+    resist any node moving toward the one it's matched with.
     """
     loss = (
         torch.abs(known_tension_mod.sum(dim=1) - est_tension_mod.sum(dim=1)).sum()
@@ -3182,6 +3189,10 @@ def instrument_param_loss(
             - torch.log10(est_params[0].bow_tension + 1e-8)).sum()
 
     for kp, ep in zip(known_params, est_params):
+        loss = loss + torch.abs(kp.output_gain - ep.output_gain).sum()
+        if not node_terms:
+            continue
+
         known_mass = torch.sort(kp.mass, dim=1).values
         est_mass = torch.sort(ep.mass, dim=1).values
 
@@ -3206,8 +3217,7 @@ def instrument_param_loss(
             + torch.abs(known_damping - est_damping).sum() \
             + torch.abs(known_gains - est_gains).sum() \
             + torch.abs(known_force_router_svals - est_force_router_svals).sum() \
-            + torch.abs(known_tension_router_svals - est_tension_router_svals).sum() \
-            + torch.abs(kp.output_gain - ep.output_gain).sum()
+            + torch.abs(known_tension_router_svals - est_tension_router_svals).sum()
 
     return loss
 
@@ -3901,7 +3911,9 @@ def synthetic_example_loss(model: 'InstrumentAutoencoder', example: dict) -> Tup
         example['known_damp_mod'], est_damp_mod,
         example['known_params'], est_params,
         example['known_rooms'], est_rooms,
-        example['known_wet_dry'], est_wet_dry)
+        example['known_wet_dry'], est_wet_dry,
+        # matching covers these, and they'd resist it
+        node_terms=MATCH_NODE_WEIGHT <= 0)
     gram_loss = PARAM_WEIGHT * control_gram_loss(
         example['known_cs'], est_cs,
         example['known_tension_mod'], est_tension_mod,
