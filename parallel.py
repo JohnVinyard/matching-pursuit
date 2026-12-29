@@ -5322,7 +5322,7 @@ if __name__ == '__main__':
             resume=args.resume)
     elif args.mode == 'self_supervised_only':
         self_supervised_only(
-            batch_size=1,
+            batch_size=2,
             n_nodes=N_NODES,
             n_samples=2 ** 17,
             n_layers=2,

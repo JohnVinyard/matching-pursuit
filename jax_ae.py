@@ -768,11 +768,12 @@ class ParallelLayerHeads(eqx.Module):
         self.to_tension = head(
             keys[1], n_nodes, weight_scale=4.,
             bias=jax.random.uniform(keys[9], (n_nodes,), minval=-3., maxval=3.))
-        # likewise, each node's own decay, from ~0.07 (a click) to ~0.95 per
-        # control frame (rings for a few seconds); see `log_space_damping`
+        # likewise, each node's own decay, from ~0.49 per control frame (60 dB
+        # down in ~0.2 seconds), through ~0.90 (the median, ~1.5 seconds), to
+        # ~0.995 (rings for the whole segment); see `log_space_damping`
         self.to_damping = head(
             keys[2], n_nodes, weight_scale=4.,
-            bias=jax.random.uniform(keys[10], (n_nodes,), minval=-5.1, maxval=-0.6))
+            bias=jax.random.uniform(keys[10], (n_nodes,), minval=-2.5, maxval=0.5))
         self.to_gain = head(keys[3], n_nodes)
         # output gain starts at 1, not ~0 (+-0.03, either sign): for the last
         # layer that's immaterial (the event is unit-normed), but every
@@ -888,7 +889,8 @@ class ParallelGenerator(eqx.Module):
     control_frames: int = eqx.field(static=True)
     n_forces: int = eqx.field(static=True)
     n_modulations: int = eqx.field(static=True)
-    modulation_scale: float = eqx.field(static=True)
+    tension_mod_scale: float = eqx.field(static=True)
+    damp_mod_scale: float = eqx.field(static=True)
     filter_size: int = eqx.field(static=True)
     mass_coeff: float = eqx.field(static=True)
     base_resonance: float = eqx.field(static=True)
@@ -907,7 +909,8 @@ class ParallelGenerator(eqx.Module):
             control_frames: int = 16,
             n_forces: int = 8,
             n_modulations: int = 4,
-            modulation_scale: float = 0.1,
+            tension_mod_scale: float = 0.1,
+            damp_mod_scale: float = -0.3,
             filter_size: int = 256,
             n_filter_taps: int = 64,
             mass_coeff: float = 0.01,
@@ -924,7 +927,13 @@ class ParallelGenerator(eqx.Module):
             the rest of the event
         n_forces, n_modulations: how many nonzero elements the force and
             the (each of the) tension/damping modulation planes keep
-        modulation_scale: the tension (log10) and damping modulations' scale
+        tension_mod_scale: the tension modulation's scale, in log10 units
+        damp_mod_scale: the damping modulation's scale, added to each node's
+            per-frame decay multiplier.  Negative, as `parallel.py`'s
+            DAMP_MOD_SCALE: `sparse_control` is non-negative, so the
+            modulation can only shorten decays, muting a ringing node.  A
+            positive scale could only lengthen them, and would run into the
+            multiplier's ceiling of 1
         integrator: 'sample_rate' or 'control_rate' (see the class docstring)
         fm_init_depth: the tension (FM) router's initial diagonal, i.e., how
             strongly each node of one layer modulates the same node of the
@@ -942,7 +951,8 @@ class ParallelGenerator(eqx.Module):
         self.control_frames = control_frames
         self.n_forces = n_forces
         self.n_modulations = n_modulations
-        self.modulation_scale = modulation_scale
+        self.tension_mod_scale = tension_mod_scale
+        self.damp_mod_scale = damp_mod_scale
         self.filter_size = filter_size
         self.mass_coeff = mass_coeff
         self.base_resonance = base_resonance
@@ -986,8 +996,8 @@ class ParallelGenerator(eqx.Module):
 
         return dict(
             forces=control(self.to_forces, self.n_forces),
-            tension_mod=control(self.to_tension_mod, self.n_modulations, self.modulation_scale),
-            damp_mod=control(self.to_damp_mod, self.n_modulations, self.modulation_scale),
+            tension_mod=control(self.to_tension_mod, self.n_modulations, self.tension_mod_scale),
+            damp_mod=control(self.to_damp_mod, self.n_modulations, self.damp_mod_scale),
             layers=[layer(h, self.base_resonance, self.tension_range) for layer in self.layers],
             room=jax.nn.softmax(self.to_room(h)),
             room_mix=jax.nn.softmax(self.to_room_mix(h)))

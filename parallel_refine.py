@@ -35,7 +35,10 @@ finite):
                                 rendering is as loud as the target (see
                                 match_level)
     performance, per node, per control frame:
-        forces                  through ste_relu
+        forces                  through ste_relu, then sparsify: only the
+                                --n-to-keep largest per example are played.
+                                What's stored stays dense, so events can
+                                still move from one step to the next
         tmod                    tension modulation, in units of
                                 TENSION_MOD_SCALE
         dmod                    damping modulation, through ste_relu, in
@@ -111,7 +114,7 @@ from torch.optim import Adam
 import parallel
 from config.dotenv import Config
 from data.audioiter import AudioIterator
-from modules import max_norm
+from modules import max_norm, sparsify
 from modules.reverb import NeuralReverb
 from parallel import (
     BASE_RESONANCE, DAMP_MOD_SCALE, EXCITATIONS, FILTER_SIZE, MASS_COEFF, N_FILTER_TAPS,
@@ -279,9 +282,11 @@ class InstrumentRefiner(nn.Module):
             depth: int,
             n_heads: int,
             rank: int,
-            window: int):
+            window: int,
+            n_to_keep: int = parallel.N_TO_KEEP):
         super().__init__()
         self.n_samples = n_samples
+        self.n_to_keep = n_to_keep
         self.n_nodes = n_nodes
         self.n_layers = n_layers
         self.n_frames = n_samples // CONTROL_RATE
@@ -414,10 +419,17 @@ class InstrumentRefiner(nn.Module):
                 bow_tension=bow_tension))
         return params
 
+    def forces(self, state: State) -> torch.Tensor:
+        """the forces as they're played: rectified, and all but the n_to_keep largest of each example zeroed"""
+        forces = ste_relu(state['forces'], STE_SLOPE)
+        if 0 < self.n_to_keep < forces[0].numel():
+            forces = sparsify(forces, n_to_keep=self.n_to_keep)
+        return forces
+
     def controls(self, state: State) -> Dict[str, torch.Tensor]:
         """the state's performance, as parallel's synth takes it"""
         return dict(
-            cs=ste_relu(state['forces'], STE_SLOPE),
+            cs=self.forces(state),
             tension_mod=state['tmod'] * TENSION_MOD_SCALE,
             damp_mod=ste_relu(state['dmod'], STE_SLOPE) * DAMP_MOD_SCALE)
 
@@ -632,6 +644,8 @@ def build_parser() -> ArgumentParser:
     parser.add_argument('--depth', type=int, default=6, help='transformer blocks')
     parser.add_argument('--heads', type=int, default=8)
     parser.add_argument('--rank', type=int, default=32, help='rank of the bilinear router/control heads')
+    parser.add_argument('--n-to-keep', type=int, default=parallel.N_TO_KEEP,
+                        help='forces played per example, the largest ones; 0 plays them all')
     parser.add_argument('--window', type=int, default=2048, help="the network's input spectrogram window")
 
     parser.add_argument('--patch-weight', type=float, default=parallel.PATCH_WEIGHT,
@@ -706,7 +720,8 @@ def main():
         depth=args.depth,
         n_heads=args.heads,
         rank=args.rank,
-        window=args.window).to(device)
+        window=args.window,
+        n_to_keep=args.n_to_keep).to(device)
     trainable = [p for p in model.parameters() if p.requires_grad]
     print(f'{sum(p.numel() for p in trainable):,} trainable parameters, device {device}')
     optim = Adam(trainable, lr=args.lr)
@@ -795,7 +810,7 @@ def main():
                         {f'est_{k}': v for k, v in model.controls(state).items()})
                 refined_audio(max_norm(audio[0]))
                 residual_audio(max_norm((t - audio)[0]))
-                forces_logger(control_image(ste_relu(state['forces'], STE_SLOPE)))
+                forces_logger(control_image(model.forces(state)))
             shown = sorted({0, 1, 2, 4, 8, 16, args.eval_steps} & set(range(args.eval_steps + 1)))
             print(
                 '  eval: ' + ' '.join(f'[{s}] {history[s]:.3f}' for s in shown)
