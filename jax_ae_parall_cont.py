@@ -8,11 +8,22 @@ repeatedly encoding the residual spectrogram, choosing the loudest candidate
 event, rendering it (`GaussianParallelGenerator`) and subtracting its
 spectrogram.
 
-The only loss is the greedy one: each step is rewarded for the energy (the L1
-norm of the residual spectrogram) it removes, relative to the target's, so the
-summed loss is -(fraction of energy removed).  The residual isn't
-differentiated through.  There is no information loss, and no self-supervised
-(synthetic) task.
+The only loss is the greedy one: each step is rewarded for the energy it
+removes from the residual spectrogram, relative to the target's.  The residual
+isn't differentiated through.  Energy is measured two ways:
+
+  * the L1 norm, at full resolution, for detail.  Summed over steps, this is
+    -(fraction of energy removed)
+  * plus --blur-weight times the squared L2 norm, averaged over N_BLUR_LEVELS
+    progressively blurred (and shrunken) copies, in time and frequency, each
+    relative to the target's (`blurred_energy_change`).  This is what tells a
+    misplaced event which way to go.  Squared, because wherever an event is
+    quieter than the residual, which is most places in a greedy
+    decomposition, the L1 it removes is just its own, wherever it is: no
+    gradient for its position, blurred or not.  The squared norm's gradient
+    follows the event's overlap with the residual instead
+
+There is no information loss, and no self-supervised (synthetic) task.
 
 Each event vector becomes, through a shared trunk:
 
@@ -97,6 +108,12 @@ INIT_MOD = 0.05
 # (1 / 2 mass) ** 2 the frequency is otherwise 0, and its gradient infinite
 MIN_OMEGA = 2 * np.pi * 20. / 22050 / PARALLEL_DT
 MAX_OMEGA = 0.95 * np.pi / PARALLEL_DT
+
+
+# the greedy loss's blurred levels, each half the resolution of the last along
+# both axes: the blurs' stds are ~1, 2, 5, 9 and 18 frames (and bins), the last
+# ~0.2 seconds at the default hop
+N_BLUR_LEVELS = 5
 
 
 class Gaussians(NamedTuple):
@@ -393,7 +410,39 @@ class GaussianParallelGenerator(eqx.Module):
 # ---------------------------------------------------------------------------
 # the greedy loss
 
-def decompose(model: EventAutoencoder, target_audio: jnp.ndarray, n_steps: int, key) -> dict:
+def blur_and_halve(x: jnp.ndarray, axis: int) -> jnp.ndarray:
+    """a binomial blur (std 1) of x along `axis`, zero-padded, keeping every other sample"""
+    x = jnp.moveaxis(x, axis, 0)
+    n = x.shape[0]
+    padded = jnp.pad(x, [(2, 2)] + [(0, 0)] * (x.ndim - 1))
+    y = sum(w / 16 * padded[i:i + n:2] for i, w in enumerate((1., 4., 6., 4., 1.)))
+    return jnp.moveaxis(y, 0, axis)
+
+
+def blur_pyramid(spec: jnp.ndarray) -> list:
+    """(n_frames, n_coeffs) -> N_BLUR_LEVELS increasingly blurred, smaller copies (linear in spec)"""
+    levels = []
+    for _ in range(N_BLUR_LEVELS):
+        spec = blur_and_halve(blur_and_halve(spec, 0), 1)
+        levels.append(spec)
+    return levels
+
+
+def blurred_energy_change(residual: jnp.ndarray, event_spec: jnp.ndarray, totals: list) -> jnp.ndarray:
+    """
+    How much subtracting `event_spec` from `residual` changes the squared L2
+    norm of each of their blurred levels, relative to `totals` (the
+    target's), averaged over levels.
+    """
+    # |r - e|^2 - |r|^2 = e * (e - 2r), and the blur is linear, so only the
+    # event's pyramid is differentiated through
+    changes = [
+        (e * (e - 2 * r)).sum() / total
+        for r, e, total in zip(blur_pyramid(residual), blur_pyramid(event_spec), totals)]
+    return jnp.stack(changes).mean()
+
+
+def decompose(model: EventAutoencoder, target_audio: jnp.ndarray, n_steps: int, key, blurred: bool = True) -> dict:
     """
     Greedily remove `n_steps` events from `target_audio`, (n_samples,).
 
@@ -403,19 +452,24 @@ def decompose(model: EventAutoencoder, target_audio: jnp.ndarray, n_steps: int, 
         audio: (n_samples,), the sum of the events
         losses: (n_steps,), the change in the residual spectrogram's L1 norm,
             relative to the target's (negative when energy is removed)
+        blurred_losses: (n_steps,), likewise, for the squared L2 norm of its
+            blurred levels (`blurred_energy_change`); 0 if not `blurred`
         residual: (n_frames, n_coeffs), the final residual spectrogram
     """
     target_spec = model.spectrogram(target_audio)
     total = jnp.abs(target_spec).sum() + 1e-8
+    blurred_totals = [(level ** 2).sum() + 1e-8 for level in blur_pyramid(target_spec)] if blurred else []
 
     def step(carry, step_key):
         residual, recon = carry
         frame, fine, magnitude, event, _ = model.encode(residual)
         audio = model.render(frame, fine, magnitude, event, step_key)
-        new_residual = residual - model.spectrogram(audio)
+        event_spec = model.spectrogram(audio)
+        new_residual = residual - event_spec
         loss = (jnp.abs(new_residual).sum() - jnp.abs(residual).sum()) / total
+        blurred_loss = blurred_energy_change(residual, event_spec, blurred_totals) if blurred else jnp.zeros(())
         carry = jax.lax.stop_gradient((new_residual, recon + audio))
-        return carry, dict(frames=frame, events=event, losses=loss)
+        return carry, dict(frames=frame, events=event, losses=loss, blurred_losses=blurred_loss)
 
     # each step is rematerialized in the backward pass, so only the carry is
     # kept per step
@@ -425,10 +479,12 @@ def decompose(model: EventAutoencoder, target_audio: jnp.ndarray, n_steps: int, 
     return dict(**out, audio=recon, residual=residual)
 
 
-def compute_loss(model: EventAutoencoder, batch: jnp.ndarray, key, n_steps: int):
+def compute_loss(model: EventAutoencoder, batch: jnp.ndarray, key, n_steps: int, blur_weight: float):
     """batch: (batch, n_samples) -> (loss, the batch's decompositions)"""
-    out = jax.vmap(lambda a, k: decompose(model, a, n_steps, k))(batch, jax.random.split(key, batch.shape[0]))
-    return out['losses'].sum(axis=-1).mean(), out
+    out = jax.vmap(lambda a, k: decompose(model, a, n_steps, k, blurred=blur_weight > 0))(
+        batch, jax.random.split(key, batch.shape[0]))
+    losses = out['losses'] + blur_weight * out['blurred_losses']
+    return losses.sum(axis=-1).mean(), out
 
 
 # ---------------------------------------------------------------------------
@@ -472,6 +528,9 @@ def build_parser() -> argparse.ArgumentParser:
     training.add_argument('--n-samples', type=int, default=2 ** 17)
     training.add_argument('--samplerate', type=int, default=22050)
     training.add_argument('--n-steps', type=int, default=32, help='events removed per segment')
+    training.add_argument('--blur-weight', type=float, default=1.,
+                          help='weight of the energy removed from blurred copies of the residual (squared L2), '
+                               'relative to that removed at full resolution (L1); 0 for the latter only')
     training.add_argument('--n-random-events', type=int, default=8,
                           help="events in the 'random-events' render: random event vectors, evenly spaced")
     training.add_argument('--lr', type=float, default=1e-4)
@@ -496,6 +555,8 @@ def validate_args(args):
         raise ValueError('--n-masses, --n-force-gaussians and --n-mod-gaussians must be at least 1')
     if not 2 * MIN_MOD_TIME_SPREAD <= args.control_samples <= args.n_samples:
         raise ValueError(f'--control-samples must be from {2 * int(MIN_MOD_TIME_SPREAD)} to --n-samples')
+    if args.blur_weight < 0:
+        raise ValueError('--blur-weight must not be negative')
     if not 0 < args.min_magnitude < args.max_magnitude:
         raise ValueError('need 0 < --min-magnitude < --max-magnitude')
 
@@ -577,7 +638,8 @@ def main():
     @eqx.filter_jit
     def train_step(model, opt_state, batch, key):
         """one step, taken only if the loss and every gradient are finite"""
-        (loss, aux), grads = eqx.filter_value_and_grad(compute_loss, has_aux=True)(model, batch, key, args.n_steps)
+        (loss, aux), grads = eqx.filter_value_and_grad(compute_loss, has_aux=True)(
+            model, batch, key, args.n_steps, args.blur_weight)
         stats = gradient_statistics(grads, leaf_names)
         taken = jnp.all(stats['leaf_finite']) & jnp.isfinite(loss)
         diagnostics = generator_diagnostics(model.generator, aux['events'])
@@ -646,7 +708,11 @@ def main():
             logger(plane / (plane.max() + 1e-12))
 
         distinct = len(np.unique(np.asarray(aux['frames'][0])))
-        print(f'{i} loss {float(loss):.4f}  distinct frames {distinct}/{args.n_steps}' + diagnostics_line)
+        removed, blurred_removed = (
+            -float(aux[k].sum(axis=-1).mean()) for k in ('losses', 'blurred_losses'))
+        print(f'{i} loss {float(loss):.4f}  removed {removed:.3f}'
+              + (f'  blurred removed {blurred_removed:.3f}' if args.blur_weight > 0 else '')
+              + f'  distinct frames {distinct}/{args.n_steps}' + diagnostics_line)
 
 
 if __name__ == '__main__':
