@@ -52,7 +52,9 @@ Each event vector becomes, through a shared trunk:
     TENSION_MOD_SCALE (positive: tension only ever tightens) or
     DAMP_MOD_SCALE (negative: decays only ever get faster).
   * the definition of each layer of --n-masses resonators
-    (`jax_ae.ParallelLayerHeads`), and the room.
+    (`jax_ae.ParallelLayerHeads`), and the room.  Mass, tension, the layer-to-layer FM and
+    the room are parameterized, and start, as `parallel.py`'s: a node's pitch
+    comes from its tension, the mass term being negligible.
 
 The gaussians are evaluated directly, at every audio sample (a gaussian of std
 >= 1 sample is, very nearly, band-limited), so moving one is an exact
@@ -82,7 +84,7 @@ from hyper_rnn import PARALLEL_DT, batch_stream, max_norm
 from jax_ae import (
     EXCITATIONS, PARALLEL_LOG_TENSION_CEILING, EventAutoencoder, ParallelLayerHeads, fft_convolve,
     format_diagnostics, generator_diagnostics, gradient_statistics, linear_recurrence, load_checkpoint,
-    load_rooms, make_optimizer, save_checkpoint, sawtooth, soft_ceiling, tree_select)
+    make_optimizer, save_checkpoint, sawtooth, soft_ceiling, tree_select)
 
 # damping is a decay per this many samples, and the noise and bow excitations
 # hear a strike as a push about this long
@@ -106,6 +108,12 @@ INIT_TIME_SPREAD = 0.1
 INIT_CHANNEL_SPREAD = 0.3
 INIT_FORCE = 0.05
 INIT_MOD = 0.05
+
+# how much higher the gains start in every layer but the last, as `parallel.py`'s
+# FM_LAYER_GAIN, and for the same peak FM at init: ~0.25 (log10 tension).  It
+# needs 15, but the gaussians' forces start larger than its encoder's, and at 15
+# the loudest nodes' FM here starts at ~1, saturated
+FM_LAYER_GAIN = 1.5
 
 # the lowest frequency a node can ring at, as `parallel.py`'s MIN_OMEGA_HZ: 20
 # Hz at 22050 Hz, in radians per PARALLEL_DT.  Where tension crosses
@@ -225,7 +233,6 @@ class GaussianParallelGenerator(eqx.Module):
     filter_size: int = eqx.field(static=True)
     mass_coeff: float = eqx.field(static=True)
     base_resonance: float = eqx.field(static=True)
-    tension_range: Tuple[float, float] = eqx.field(static=True)
 
     def __init__(
             self,
@@ -240,9 +247,8 @@ class GaussianParallelGenerator(eqx.Module):
             n_layers: int = 2,
             filter_size: int = 256,
             n_filter_taps: int = 64,
-            mass_coeff: float = 0.01,
+            mass_coeff: float = 1.,
             base_resonance: float = 0.02,
-            tension_range: Tuple[float, float] = (1., 8.),
             width: int = 256):
         """
         rooms: (n_rooms, n_samples)
@@ -254,7 +260,6 @@ class GaussianParallelGenerator(eqx.Module):
         self.filter_size = filter_size
         self.mass_coeff = mass_coeff
         self.base_resonance = base_resonance
-        self.tension_range = tension_range
 
         keys = jax.random.split(key, 6 + n_layers)
         self.trunk = eqx.nn.MLP(
@@ -265,9 +270,18 @@ class GaussianParallelGenerator(eqx.Module):
             width, n_mod_gaussians, n_masses, control_samples, MIN_MOD_TIME_SPREAD, INIT_MOD, keys[2])
         self.to_damp_mod = GaussianHead(
             width, n_mod_gaussians, n_masses, control_samples, MIN_MOD_TIME_SPREAD, INIT_MOD, keys[3])
-        self.layers = [ParallelLayerHeads(width, n_masses, n_filter_taps, k) for k in keys[6:]]
-        self.to_room = eqx.nn.Linear(width, rooms.shape[0], key=keys[4])
-        self.to_room_mix = eqx.nn.Linear(width, 2, key=keys[5])
+        # every layer but the last is heard only as FM on the next
+        self.layers = [
+            ParallelLayerHeads(
+                width, n_masses, n_filter_taps, k, gain_scale=1. if i == n_layers - 1 else FM_LAYER_GAIN)
+            for i, k in enumerate(keys[6:])]
+        # as `parallel.py`'s: a rectified mixture of rooms, and an
+        # unconstrained dry/wet mix, starting mostly dry
+        to_room = eqx.nn.Linear(width, rooms.shape[0], key=keys[4])
+        self.to_room = eqx.tree_at(
+            lambda l: l.bias, to_room, jax.random.uniform(jax.random.fold_in(keys[4], 1), (rooms.shape[0],)))
+        self.to_room_mix = eqx.tree_at(
+            lambda l: l.bias, eqx.nn.Linear(width, 2, key=keys[5]), jnp.array([1., 0.5]))
         self.rooms = jnp.asarray(rooms)
 
     def prepare(self):
@@ -281,9 +295,9 @@ class GaussianParallelGenerator(eqx.Module):
             forces=self.to_forces(h),
             tension_mod=self.to_tension_mod(h),
             damp_mod=self.to_damp_mod(h),
-            layers=[layer(h, self.base_resonance, self.tension_range) for layer in self.layers],
-            room=jax.nn.softmax(self.to_room(h)),
-            room_mix=jax.nn.softmax(self.to_room_mix(h)))
+            layers=[layer(h, self.base_resonance) for layer in self.layers],
+            room=jax.nn.relu(self.to_room(h)),
+            room_mix=self.to_room_mix(h))
 
     def channel_weights(self, g: Gaussians) -> jnp.ndarray:
         """(n_masses, n_gaussians): each gaussian's amplitude on each channel"""
@@ -384,8 +398,9 @@ class GaussianParallelGenerator(eqx.Module):
         dry = out.sum(axis=0)
 
         room = p['room'] @ jax.lax.stop_gradient(self.rooms)
-        room = room / (jnp.linalg.norm(room) + 1e-8)
-        wet = fft_convolve(dry, room, self.n_samples)
+        # `parallel.py` convolves with orthonormal FFTs on a 2x buffer, which
+        # scales the wet signal by this.  Without it, it drowns out the dry
+        wet = fft_convolve(dry, room, self.n_samples) / np.sqrt(2 * self.n_samples)
         return p['room_mix'][0] * dry + p['room_mix'][1] * wet
 
     def control_planes(self, event: jnp.ndarray, step: int = 64) -> dict:
@@ -625,12 +640,24 @@ def validate_args(args):
         raise ValueError('need 0 < --min-magnitude < --max-magnitude')
 
 
+def load_raw_rooms(path: str, samplerate: int, size: int) -> np.ndarray:
+    """(n_rooms, size): the impulse responses in `path`, at their own levels, as `parallel.py`'s NeuralReverb"""
+    from librosa import load
+
+    paths = sorted(glob.glob(os.path.join(path, '*.wav')))
+    if not paths:
+        raise ValueError(f'no .wav impulse responses found in {path}')
+    rooms = [load(p, sr=samplerate)[0][:size] for p in paths]
+    print(f'loaded {len(rooms)} impulse responses from {path}')
+    return np.stack([np.pad(room, (0, size - len(room))) for room in rooms]).astype(np.float32)
+
+
 def build_model(args, model_key, generator_key) -> EventAutoencoder:
     from config.dotenv import Config
     generator = GaussianParallelGenerator(
         event_dim=args.event_dim,
         n_samples=args.n_samples,
-        rooms=load_rooms(args.rooms_path or Config.impulse_response_path(), args.samplerate, args.n_samples),
+        rooms=load_raw_rooms(args.rooms_path or Config.impulse_response_path(), args.samplerate, args.n_samples),
         key=generator_key,
         n_masses=args.n_masses,
         n_force_gaussians=args.n_force_gaussians,

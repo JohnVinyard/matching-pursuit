@@ -684,7 +684,7 @@ def sawtooth(cycles_per_sample: jnp.ndarray, n_samples: int) -> jnp.ndarray:
 EXCITATIONS = ('impulse', 'noise', 'bow')
 
 # overflow guard for ParallelGenerator's (log10) tension: the base exponent
-# and the bow's are sigmoid-bounded, but the modulations added to the base
+# and the bow's are capped (ParallelLayerHeads), but the modulations added to the base
 # -- the tension modulation and, above all, the previous layer's output,
 # routed (FM: up to |output_gain| times a router column's abs sum, neither
 # bounded) -- are not, and float32 `10 ** x` overflows at x ~ 38.5.  The
@@ -728,11 +728,32 @@ def log_space_damping(x: jnp.ndarray, base_resonance: float) -> jnp.ndarray:
     return 1 - (1 - base_resonance) * jnp.exp(jax.nn.sigmoid(x) * np.log(MIN_DAMPING_LOSS))
 
 
+# as `parallel.py`'s TENSION_EXPONENT_RANGE: where each node's log10 tension
+# starts
+PARALLEL_INIT_TENSION = (4., 9.)
+# as `parallel.py`'s FM_LAYER_GAIN: how much higher ParallelGenerator's gains
+# start in every layer but the last, which are heard only as FM on the next.
+# For the same peak FM at init, ~0.25 (log10 tension): it needs 15, but the
+# forces here start larger, and at 15 the loudest nodes' FM starts near 1,
+# saturated
+PARALLEL_FM_LAYER_GAIN = 3.
+
+
 class ParallelLayerHeads(eqx.Module):
     """
     One layer's `InstrumentHyperNetwork`, from `parallel.py`: everything that
     defines a layer of `n_nodes` routed, modified damped harmonic
-    oscillators, from the generator's shared (trunk) features.
+    oscillators, from the generator's shared (trunk) features.  As there:
+
+      - mass starts at U(0, 1), and isn't scaled down (`mass_coeff`, 1).
+        Starting near 0, times 0.01, (1 / 2 mass) ** 2 was larger than the
+        tension on 77% of nodes, and so set their pitch, and the modulations
+        and FM hardly moved it
+      - log10 tension is the head's own output, starting at
+        U(*PARALLEL_INIT_TENSION), and bounded only by the soft ceiling
+      - gains start at U(0.5, 1.5), times `gain_scale`.  Not near 0: the drive
+        is divided by the mass, so that would leave the FM, and the gradient
+        to the layers it comes from, close to nothing
     """
     to_mass: eqx.nn.Linear
     to_tension: eqx.nn.Linear
@@ -749,8 +770,9 @@ class ParallelLayerHeads(eqx.Module):
     n_nodes: int = eqx.field(static=True)
     n_filter_taps: int = eqx.field(static=True)
 
-    def __init__(self, width: int, n_nodes: int, n_filter_taps: int, key, fm_init_depth: float = 0.3):
+    def __init__(self, width: int, n_nodes: int, n_filter_taps: int, key, gain_scale: float = 1.):
         keys = jax.random.split(key, 11)
+        mass_key, tension_key, gain_key = jax.random.split(jax.random.fold_in(key, 3), 3)
         self.n_nodes = n_nodes
         self.n_filter_taps = n_filter_taps
 
@@ -762,19 +784,20 @@ class ParallelLayerHeads(eqx.Module):
             return layer
 
         eye = jnp.eye(n_nodes).reshape(-1)
-        self.to_mass = head(keys[0], n_nodes)
-        # each node starts at its own pitch, spread over the whole tension
-        # range (see `parameters`), which the event vector then moves
+        self.to_mass = head(keys[0], n_nodes, bias=jax.random.uniform(mass_key, (n_nodes,), minval=-1., maxval=1.))
+        # each node starts at its own pitch, which the event vector then moves
+        lo, hi = PARALLEL_INIT_TENSION
         self.to_tension = head(
             keys[1], n_nodes, weight_scale=4.,
-            bias=jax.random.uniform(keys[9], (n_nodes,), minval=-3., maxval=3.))
+            bias=jax.random.uniform(tension_key, (n_nodes,), minval=lo, maxval=hi))
         # likewise, each node's own decay, from ~0.49 per control frame (60 dB
         # down in ~0.2 seconds), through ~0.90 (the median, ~1.5 seconds), to
         # ~0.995 (rings for the whole segment); see `log_space_damping`
         self.to_damping = head(
             keys[2], n_nodes, weight_scale=4.,
             bias=jax.random.uniform(keys[10], (n_nodes,), minval=-2.5, maxval=0.5))
-        self.to_gain = head(keys[3], n_nodes)
+        self.to_gain = head(
+            keys[3], n_nodes, bias=gain_scale * jax.random.uniform(gain_key, (n_nodes,), minval=0.5, maxval=1.5))
         # output gain starts at 1, not ~0 (+-0.03, either sign): for the last
         # layer that's immaterial (the event is unit-normed), but every
         # earlier layer reaches the output only as FM, through this gain
@@ -782,33 +805,25 @@ class ParallelLayerHeads(eqx.Module):
         self.to_filters = head(keys[5], n_nodes * n_filter_taps)
         self.to_filters_mix = head(keys[6], n_nodes * 2)
         # as in `parallel.py`'s `Layer`: forces start (nearly) routed to their
-        # own nodes, and so does the layer-to-layer tension (FM) routing, at
-        # `fm_init_depth`.  At 0 (and with the output gain at ~0.03), the
-        # FM was ~1e-5 log10 units deep, and an earlier layer's gradients
-        # 1e3-1e6x smaller than the last layer's; at 0.3, its peak FM is
-        # ~0.25 log10 units of tension (a ~1.33x frequency swing at the
-        # loudest moments, decaying with the earlier layer), and its
-        # gradients within ~1-50x of the last layer's
+        # own nodes, and so does the layer-to-layer tension (FM) routing
         self.to_force_router = head(keys[7], n_nodes * n_nodes, weight_scale=0.1, bias=eye)
-        self.to_tension_router = head(keys[8], n_nodes * n_nodes, weight_scale=0.1, bias=fm_init_depth * eye)
+        self.to_tension_router = head(keys[8], n_nodes * n_nodes, weight_scale=0.1, bias=eye)
 
         # the sample-rate integrator's excitation (unused by the control-rate
         # one).  Keys folded in from `key`, rather than split along with the
         # rest, so the heads above initialize exactly as they did before.
         # Each node's drive is a mix of EXCITATIONS, starting even
         self.to_excitation_mix = head(jax.random.fold_in(key, 1), n_nodes * len(EXCITATIONS), bias=jnp.zeros(n_nodes * len(EXCITATIONS)))
-        # and the bow's frequency, as a log10 tension over the same range as
-        # the nodes', each node's bow starting at its own node's tension
+        # and the bow's frequency, as a log10 tension like the nodes', each node's bow starting at its own node's tension
         # (same bias), so a bowed node starts out driven at its own pitch
         self.to_bow_tension = head(
             jax.random.fold_in(key, 2), n_nodes, weight_scale=4., bias=self.to_tension.bias)
 
-    def __call__(self, h: jnp.ndarray, base_resonance: float, tension_range: Tuple[float, float]) -> dict:
+    def __call__(self, h: jnp.ndarray, base_resonance: float) -> dict:
         n = self.n_nodes
-        lo, hi = tension_range
         return dict(
             mass=1e-5 + jnp.abs(self.to_mass(h)),
-            log_tension=lo + jax.nn.sigmoid(self.to_tension(h)) * (hi - lo),
+            log_tension=soft_ceiling(self.to_tension(h), PARALLEL_LOG_TENSION_CEILING),
             damping=log_space_damping(self.to_damping(h), base_resonance),
             gain=self.to_gain(h),
             output_gain=self.to_output_gain(h)[0],
@@ -817,7 +832,7 @@ class ParallelLayerHeads(eqx.Module):
             force_router=self.to_force_router(h).reshape(n, n),
             tension_router=self.to_tension_router(h).reshape(n, n),
             excitation_mix=jax.nn.softmax(self.to_excitation_mix(h).reshape(n, len(EXCITATIONS)), axis=-1),
-            bow_log_tension=lo + jax.nn.sigmoid(self.to_bow_tension(h)) * (hi - lo))
+            bow_log_tension=soft_ceiling(self.to_bow_tension(h), PARALLEL_LOG_TENSION_CEILING))
 
 
 class ParallelGenerator(eqx.Module):
@@ -868,10 +883,8 @@ class ParallelGenerator(eqx.Module):
     last layer's nodes are summed, then the room is applied.  Events are
     `n_samples` long.
 
-    Departures from `parallel.py`: tension is bounded, `10 ** (lo + sigmoid
-    * (hi - lo))`, its non-dictionary path, with the raw head initialized
-    to spread the nodes over the range; the oscillator's frequency is
-    clipped below Nyquist; the room mixture and dry/wet mix are softmaxes
+    Departures from `parallel.py`: the excitation mix and bow frequency are
+    per node, rather than per instrument; the room mixture and dry/wet mix are softmaxes
     (as in `ResonanceGenerator`), rather than relu'd and unconstrained.
     """
     trunk: eqx.nn.MLP
@@ -894,7 +907,6 @@ class ParallelGenerator(eqx.Module):
     filter_size: int = eqx.field(static=True)
     mass_coeff: float = eqx.field(static=True)
     base_resonance: float = eqx.field(static=True)
-    tension_range: Tuple[float, float] = eqx.field(static=True)
     integrator: str = eqx.field(static=True)
 
     def __init__(
@@ -913,12 +925,10 @@ class ParallelGenerator(eqx.Module):
             damp_mod_scale: float = -0.3,
             filter_size: int = 256,
             n_filter_taps: int = 64,
-            mass_coeff: float = 0.01,
+            mass_coeff: float = 1.,
             base_resonance: float = 0.02,
-            tension_range: Tuple[float, float] = (1., 8.),
             width: int = 256,
-            integrator: str = 'sample_rate',
-            fm_init_depth: float = 0.3):
+            integrator: str = 'sample_rate'):
         """
         rooms: (n_rooms, n_samples)
         control_frames: the control signals span the event's first
@@ -935,9 +945,6 @@ class ParallelGenerator(eqx.Module):
             positive scale could only lengthen them, and would run into the
             multiplier's ceiling of 1
         integrator: 'sample_rate' or 'control_rate' (see the class docstring)
-        fm_init_depth: the tension (FM) router's initial diagonal, i.e., how
-            strongly each node of one layer modulates the same node of the
-            next, at init (see `ParallelLayerHeads`)
         """
         if n_samples % control_rate != 0:
             raise ValueError('n_samples must be divisible by control_rate')
@@ -956,7 +963,6 @@ class ParallelGenerator(eqx.Module):
         self.filter_size = filter_size
         self.mass_coeff = mass_coeff
         self.base_resonance = base_resonance
-        self.tension_range = tension_range
 
         control_size = n_nodes * control_frames
         self.trunk = eqx.nn.MLP(
@@ -965,7 +971,10 @@ class ParallelGenerator(eqx.Module):
         self.to_tension_mod = eqx.nn.Linear(width, control_size, key=keys[2])
         self.to_damp_mod = eqx.nn.Linear(width, control_size, key=keys[3])
         self.layers = [
-            ParallelLayerHeads(width, n_nodes, n_filter_taps, keys[6 + i], fm_init_depth) for i in range(n_layers)]
+            ParallelLayerHeads(
+                width, n_nodes, n_filter_taps, keys[6 + i],
+                gain_scale=1. if i == n_layers - 1 else PARALLEL_FM_LAYER_GAIN)
+            for i in range(n_layers)]
         self.to_room = eqx.nn.Linear(width, rooms.shape[0], key=keys[4])
         self.to_room_mix = eqx.nn.Linear(width, 2, key=keys[5])
         self.rooms = jnp.asarray(rooms)
@@ -998,7 +1007,7 @@ class ParallelGenerator(eqx.Module):
             forces=control(self.to_forces, self.n_forces),
             tension_mod=control(self.to_tension_mod, self.n_modulations, self.tension_mod_scale),
             damp_mod=control(self.to_damp_mod, self.n_modulations, self.damp_mod_scale),
-            layers=[layer(h, self.base_resonance, self.tension_range) for layer in self.layers],
+            layers=[layer(h, self.base_resonance) for layer in self.layers],
             room=jax.nn.softmax(self.to_room(h)),
             room_mix=jax.nn.softmax(self.to_room_mix(h)))
 
@@ -1081,7 +1090,7 @@ class ParallelGenerator(eqx.Module):
         mass = p['mass'][:, None] * self.mass_coeff
 
         # modulations accumulate in log10 space; the base tension's exponent
-        # is bounded, but the modulations aren't, so the total is capped
+        # is capped, but the modulations aren't, so the total is capped
         # before anything exponentiates it (see TENSION_CEILING_MARGIN)
         log_tension = p['log_tension'][:, None] + self.upsample(tension_mod)
         if previous is not None:
