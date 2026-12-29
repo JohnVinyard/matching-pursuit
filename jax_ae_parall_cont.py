@@ -10,7 +10,7 @@ spectrogram.
 
 The only loss is the greedy one: each step is rewarded for the energy it
 removes from the residual spectrogram, relative to the target's.  The residual
-isn't differentiated through.  Energy is measured two ways:
+isn't differentiated through.  Energy is measured three ways:
 
   * the L1 norm, at full resolution, for detail.  Summed over steps, this is
     -(fraction of energy removed)
@@ -22,6 +22,10 @@ isn't differentiated through.  Energy is measured two ways:
     decomposition, the L1 it removes is just its own, wherever it is: no
     gradient for its position, blurred or not.  The squared norm's gradient
     follows the event's overlap with the residual instead
+  * plus --ratio-weight times the L1 norm at full resolution again, but with
+    each cell divided by the residual's local level around it
+    (`local_scale`), so it's the *ratio* of what's left nearby that counts,
+    and quiet detail as much as loud
 
 There is no information loss, and no self-supervised (synthetic) task.
 
@@ -114,6 +118,18 @@ MAX_OMEGA = 0.95 * np.pi / PARALLEL_DT
 # both axes: the blurs' stds are ~1, 2, 5, 9 and 18 frames (and bins), the last
 # ~0.2 seconds at the default hop
 N_BLUR_LEVELS = 5
+
+# the ratio loss (see `local_scale`): the level is local to 2 **
+# RATIO_BLUR_LEVELS frames and bins or so (a blur of std ~4.6), and is floored
+# at these fractions of the target's local level (so what little is left of a
+# region that's mostly explained isn't scaled all the way back up) and of the
+# target's mean level (so near-silence isn't).  On a real clip, whose median
+# local level was -33 dB from its mean, a global floor of -60 dB made untrained
+# events cost far more for spilling into near-silence than they could ever gain,
+# at a tenth of the loudness the plain L1 does; -40 dB is much milder
+RATIO_BLUR_LEVELS = 3
+RATIO_LOCAL_FLOOR = 0.1
+RATIO_GLOBAL_FLOOR = 1e-2
 
 
 class Gaussians(NamedTuple):
@@ -419,10 +435,10 @@ def blur_and_halve(x: jnp.ndarray, axis: int) -> jnp.ndarray:
     return jnp.moveaxis(y, 0, axis)
 
 
-def blur_pyramid(spec: jnp.ndarray) -> list:
-    """(n_frames, n_coeffs) -> N_BLUR_LEVELS increasingly blurred, smaller copies (linear in spec)"""
+def blur_pyramid(spec: jnp.ndarray, n_levels: int = N_BLUR_LEVELS) -> list:
+    """(n_frames, n_coeffs) -> n_levels increasingly blurred, smaller copies (linear in spec)"""
     levels = []
-    for _ in range(N_BLUR_LEVELS):
+    for _ in range(n_levels):
         spec = blur_and_halve(blur_and_halve(spec, 0), 1)
         levels.append(spec)
     return levels
@@ -442,7 +458,38 @@ def blurred_energy_change(residual: jnp.ndarray, event_spec: jnp.ndarray, totals
     return jnp.stack(changes).mean()
 
 
-def decompose(model: EventAutoencoder, target_audio: jnp.ndarray, n_steps: int, key, blurred: bool = True) -> dict:
+def stretch(x: jnp.ndarray, axis: int, step: int, n: int) -> jnp.ndarray:
+    """x, sampled every `step` along `axis`, linearly interpolated back to n samples"""
+    position = np.arange(n) / step
+    lo = np.floor(position).astype(int)
+    hi = np.minimum(lo + 1, x.shape[axis] - 1)
+    frac = jnp.asarray(position - lo, x.dtype).reshape([-1 if i == axis else 1 for i in range(x.ndim)])
+    return jnp.take(x, lo, axis=axis) * (1 - frac) + jnp.take(x, hi, axis=axis) * frac
+
+
+def local_level(spec: jnp.ndarray) -> jnp.ndarray:
+    """(n_frames, n_coeffs) -> the same shape: the local (blurred) mean of |spec|"""
+    def blur(x):
+        x = blur_pyramid(x, RATIO_BLUR_LEVELS)[-1]
+        for axis, n in enumerate(spec.shape):
+            x = stretch(x, axis, 2 ** RATIO_BLUR_LEVELS, n)
+        return x
+
+    # over the blur of ones, so the zero padding doesn't lower it at the edges
+    return blur(jnp.abs(spec)) / blur(jnp.ones_like(spec))
+
+
+def local_scale(residual: jnp.ndarray, floor: jnp.ndarray) -> jnp.ndarray:
+    """what the ratio loss divides each cell by: the residual's local level, floored (`ratio_floor`)"""
+    return jax.lax.stop_gradient(jnp.maximum(local_level(residual), floor))
+
+
+def ratio_floor(target_spec: jnp.ndarray) -> jnp.ndarray:
+    return jnp.maximum(
+        RATIO_LOCAL_FLOOR * local_level(target_spec), RATIO_GLOBAL_FLOOR * jnp.abs(target_spec).mean() + 1e-8)
+
+
+def decompose(model: EventAutoencoder, target_audio: jnp.ndarray, n_steps: int, key, blurred: bool = True, ratio: bool = True) -> dict:
     """
     Greedily remove `n_steps` events from `target_audio`, (n_samples,).
 
@@ -454,11 +501,18 @@ def decompose(model: EventAutoencoder, target_audio: jnp.ndarray, n_steps: int, 
             relative to the target's (negative when energy is removed)
         blurred_losses: (n_steps,), likewise, for the squared L2 norm of its
             blurred levels (`blurred_energy_change`); 0 if not `blurred`
+        ratio_losses: (n_steps,), the change in the residual's L1 norm with
+            each cell divided by its `local_scale`, relative to the
+            target's; 0 if not `ratio`.  Each step has its own scale, so
+            these can add up to less than -1
         residual: (n_frames, n_coeffs), the final residual spectrogram
     """
     target_spec = model.spectrogram(target_audio)
     total = jnp.abs(target_spec).sum() + 1e-8
     blurred_totals = [(level ** 2).sum() + 1e-8 for level in blur_pyramid(target_spec)] if blurred else []
+    if ratio:
+        floor = ratio_floor(target_spec)
+        ratio_total = (jnp.abs(target_spec) / local_scale(target_spec, floor)).sum() + 1e-8
 
     def step(carry, step_key):
         residual, recon = carry
@@ -468,8 +522,13 @@ def decompose(model: EventAutoencoder, target_audio: jnp.ndarray, n_steps: int, 
         new_residual = residual - event_spec
         loss = (jnp.abs(new_residual).sum() - jnp.abs(residual).sum()) / total
         blurred_loss = blurred_energy_change(residual, event_spec, blurred_totals) if blurred else jnp.zeros(())
+        ratio_loss = jnp.zeros(())
+        if ratio:
+            change = jnp.abs(new_residual) - jnp.abs(residual)
+            ratio_loss = (change / local_scale(residual, floor)).sum() / ratio_total
         carry = jax.lax.stop_gradient((new_residual, recon + audio))
-        return carry, dict(frames=frame, events=event, losses=loss, blurred_losses=blurred_loss)
+        return carry, dict(
+            frames=frame, events=event, losses=loss, blurred_losses=blurred_loss, ratio_losses=ratio_loss)
 
     # each step is rematerialized in the backward pass, so only the carry is
     # kept per step
@@ -479,11 +538,13 @@ def decompose(model: EventAutoencoder, target_audio: jnp.ndarray, n_steps: int, 
     return dict(**out, audio=recon, residual=residual)
 
 
-def compute_loss(model: EventAutoencoder, batch: jnp.ndarray, key, n_steps: int, blur_weight: float):
+def compute_loss(
+        model: EventAutoencoder, batch: jnp.ndarray, key, n_steps: int, blur_weight: float, ratio_weight: float):
     """batch: (batch, n_samples) -> (loss, the batch's decompositions)"""
-    out = jax.vmap(lambda a, k: decompose(model, a, n_steps, k, blurred=blur_weight > 0))(
+    out = jax.vmap(lambda a, k: decompose(
+        model, a, n_steps, k, blurred=blur_weight > 0, ratio=ratio_weight > 0))(
         batch, jax.random.split(key, batch.shape[0]))
-    losses = out['losses'] + blur_weight * out['blurred_losses']
+    losses = out['losses'] + blur_weight * out['blurred_losses'] + ratio_weight * out['ratio_losses']
     return losses.sum(axis=-1).mean(), out
 
 
@@ -530,7 +591,10 @@ def build_parser() -> argparse.ArgumentParser:
     training.add_argument('--n-steps', type=int, default=32, help='events removed per segment')
     training.add_argument('--blur-weight', type=float, default=1.,
                           help='weight of the energy removed from blurred copies of the residual (squared L2), '
-                               'relative to that removed at full resolution (L1); 0 for the latter only')
+                               'relative to that removed at full resolution (L1); 0 to leave it out')
+    training.add_argument('--ratio-weight', type=float, default=0.3,
+                          help="weight of the energy removed relative to the residual's local level, so quiet "
+                               'detail counts as much as loud; 0 to leave it out')
     training.add_argument('--n-random-events', type=int, default=8,
                           help="events in the 'random-events' render: random event vectors, evenly spaced")
     training.add_argument('--lr', type=float, default=1e-4)
@@ -555,8 +619,8 @@ def validate_args(args):
         raise ValueError('--n-masses, --n-force-gaussians and --n-mod-gaussians must be at least 1')
     if not 2 * MIN_MOD_TIME_SPREAD <= args.control_samples <= args.n_samples:
         raise ValueError(f'--control-samples must be from {2 * int(MIN_MOD_TIME_SPREAD)} to --n-samples')
-    if args.blur_weight < 0:
-        raise ValueError('--blur-weight must not be negative')
+    if args.blur_weight < 0 or args.ratio_weight < 0:
+        raise ValueError('--blur-weight and --ratio-weight must not be negative')
     if not 0 < args.min_magnitude < args.max_magnitude:
         raise ValueError('need 0 < --min-magnitude < --max-magnitude')
 
@@ -639,7 +703,7 @@ def main():
     def train_step(model, opt_state, batch, key):
         """one step, taken only if the loss and every gradient are finite"""
         (loss, aux), grads = eqx.filter_value_and_grad(compute_loss, has_aux=True)(
-            model, batch, key, args.n_steps, args.blur_weight)
+            model, batch, key, args.n_steps, args.blur_weight, args.ratio_weight)
         stats = gradient_statistics(grads, leaf_names)
         taken = jnp.all(stats['leaf_finite']) & jnp.isfinite(loss)
         diagnostics = generator_diagnostics(model.generator, aux['events'])
@@ -708,10 +772,11 @@ def main():
             logger(plane / (plane.max() + 1e-12))
 
         distinct = len(np.unique(np.asarray(aux['frames'][0])))
-        removed, blurred_removed = (
-            -float(aux[k].sum(axis=-1).mean()) for k in ('losses', 'blurred_losses'))
+        removed, blurred_removed, ratio_removed = (
+            -float(aux[k].sum(axis=-1).mean()) for k in ('losses', 'blurred_losses', 'ratio_losses'))
         print(f'{i} loss {float(loss):.4f}  removed {removed:.3f}'
               + (f'  blurred removed {blurred_removed:.3f}' if args.blur_weight > 0 else '')
+              + (f'  ratio removed {ratio_removed:.3f}' if args.ratio_weight > 0 else '')
               + f'  distinct frames {distinct}/{args.n_steps}' + diagnostics_line)
 
 
