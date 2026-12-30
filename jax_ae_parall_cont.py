@@ -27,7 +27,16 @@ isn't differentiated through.  Energy is measured three ways:
     (`local_scale`), so it's the *ratio* of what's left nearby that counts,
     and quiet detail as much as loud
 
-There is no information loss, and no self-supervised (synthetic) task.
+There is no information loss.
+
+--instrument-params (off by default) adds a self-supervised task to that loss,
+after `parallel_splat.py`'s self-supervised modes: a random instrument, played
+by random gaussians (`random_instrument`), is rendered at the very start of an
+otherwise empty segment.  The segment is encoded once, the first frame's event
+vector is taken, whichever frame is loudest, and the parameters the generator
+decodes from it are compared with the known ones (`instrument_params_loss`).
+Only parameters are compared, never audio, so nothing estimated is rendered,
+and the magnitude and fine position heads aren't trained by it.
 
 Each event vector becomes, through a shared trunk:
 
@@ -77,12 +86,13 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 from conjure import SqliteCollection, SupportedContentType, NumpySerializer, NumpyDeserializer, loggers, serve_conjure
 from conjure.logger import encode_audio
 
 from hyper_rnn import PARALLEL_DT, batch_stream, max_norm
 from jax_ae import (
-    EXCITATIONS, PARALLEL_LOG_TENSION_CEILING, EventAutoencoder, ParallelLayerHeads, fft_convolve,
+    EXCITATIONS, PARALLEL_INIT_TENSION, PARALLEL_LOG_TENSION_CEILING, EventAutoencoder, ParallelLayerHeads, fft_convolve, log_space_damping,
     format_diagnostics, generator_diagnostics, gradient_statistics, linear_recurrence, load_checkpoint,
     make_optimizer, save_checkpoint, sawtooth, soft_ceiling, tree_select)
 
@@ -201,15 +211,22 @@ class GaussianHead(eqx.Module):
         self.linear = eqx.tree_at(
             lambda l: (l.weight, l.bias), linear, (linear.weight * 4., bias.reshape(-1)))
 
+    @property
+    def max_time_spread(self) -> float:
+        return MAX_SPREAD * self.control_samples
+
+    @property
+    def max_channel_spread(self) -> float:
+        return max(MIN_CHANNEL_SPREAD, MAX_SPREAD * self.n_channels)
+
     def __call__(self, h: jnp.ndarray) -> Gaussians:
         time_center, channel_center, time_spread, channel_spread, amplitude = \
             self.linear(h).reshape(5, self.n_gaussians)
         return Gaussians(
             time_center=jax.nn.sigmoid(time_center) * self.control_samples,
             channel_center=jax.nn.sigmoid(channel_center) * (self.n_channels - 1),
-            time_spread=log_interpolate(time_spread, self.min_time_spread, MAX_SPREAD * self.control_samples),
-            channel_spread=log_interpolate(
-                channel_spread, MIN_CHANNEL_SPREAD, max(MIN_CHANNEL_SPREAD, MAX_SPREAD * self.n_channels)),
+            time_spread=log_interpolate(time_spread, self.min_time_spread, self.max_time_spread),
+            channel_spread=log_interpolate(channel_spread, MIN_CHANNEL_SPREAD, self.max_channel_spread),
             amplitude=jax.nn.softplus(amplitude))
 
 
@@ -383,7 +400,10 @@ class GaussianParallelGenerator(eqx.Module):
         return jnp.tanh(z * p['gain'][:, None]) * p['output_gain']
 
     def __call__(self, event: jnp.ndarray, key=None, context=None) -> jnp.ndarray:
-        p = self.parameters(event)
+        return self.synthesize(self.parameters(event), key)
+
+    def synthesize(self, p: dict, key=None) -> jnp.ndarray:
+        """p: an instrument and its control signals, as `parameters` returns -> (n_samples,)"""
         keys = jax.random.split(jax.random.key(0) if key is None else key, len(p['layers']))
 
         t = jnp.arange(self.n_samples, dtype=jnp.float32)
@@ -564,6 +584,225 @@ def compute_loss(
 
 
 # ---------------------------------------------------------------------------
+# --instrument-params: recovering a known, random instrument's parameters
+
+# what the known instruments are drawn from: `parallel.py`'s SYNTHETIC_*_RANGEs
+# (see there; copied, since importing it builds models on the GPU), with
+# tension from its TENSION_EXPONENT_RANGE, PARALLEL_INIT_TENSION here
+KNOWN_LOG10_MASS = (-2., 0.5)
+KNOWN_RAW_DAMPING = (-5., 3.)
+KNOWN_FILTERS_MIX = (-1., 1.)
+KNOWN_LOG10_GAIN = (-1., 1.3)
+KNOWN_LOG10_OUTPUT_GAIN = (-1., 0.2)
+KNOWN_LOG10_ROUTER_SPREAD = (-3., -0.5)
+KNOWN_EXCITATION_LOGIT = (-5., 5.)
+KNOWN_ROOM_EXPONENT = 8
+# and `parallel_splat.py`'s, for the gaussians.  Their time spreads cover all
+# the heads can make
+KNOWN_AMPLITUDE = (0.1, 1.)
+KNOWN_MAX_CHANNEL_SPREAD = 2.
+
+# `gaussian_cloud_loss`: what a spread being at its max rather than its min
+# costs, relative to being a whole axis away in time or channel
+SPREAD_WEIGHT = 0.1
+
+
+def random_gaussians(key, head: GaussianHead) -> Gaussians:
+    """
+    Known gaussians, as many as `head` makes, but only a random number of them
+    (at least 1) audible: the rest have an amplitude of 0.
+    """
+    n = head.n_gaussians
+    keys = jax.random.split(key, 6)
+
+    def uniform(k, lo=0., hi=1.):
+        return jax.random.uniform(k, (n,), minval=lo, maxval=hi)
+
+    max_channel_spread = min(KNOWN_MAX_CHANNEL_SPREAD, head.max_channel_spread)
+    n_audible = jax.random.randint(keys[5], (), 1, n + 1)
+    return Gaussians(
+        time_center=uniform(keys[0]) * head.control_samples,
+        channel_center=uniform(keys[1]) * (head.n_channels - 1),
+        time_spread=head.min_time_spread * (head.max_time_spread / head.min_time_spread) ** uniform(keys[2]),
+        channel_spread=MIN_CHANNEL_SPREAD * (max_channel_spread / MIN_CHANNEL_SPREAD) ** uniform(keys[3]),
+        amplitude=uniform(keys[4], *KNOWN_AMPLITUDE) * (jnp.arange(n) < n_audible))
+
+
+def random_instrument(key, generator: GaussianParallelGenerator) -> dict:
+    """
+    A random instrument, and the control signals playing it, laid out as
+    `generator.parameters`' are; after `parallel.random_synthetic_instrument`.
+
+    Its nodes are in order of the last (audible) layer's pitch, so that the
+    channel axis means something, and there's one right answer.  Like
+    `parallel.py`'s, it has a single excitation mix and bow, for every node of
+    every layer.
+    """
+    n = generator.n_masses
+    n_layers = len(generator.layers)
+    n_taps = generator.layers[0].n_filter_taps
+    keys = iter(jax.random.split(key, 9 + 16 * n_layers))
+
+    def uniform(lo_hi, *shape):
+        return jax.random.uniform(next(keys), shape, minval=lo_hi[0], maxval=lo_hi[1])
+
+    def per_node(lo_hi):
+        """uniform within a random sub-range of lo_hi, so instruments differ as wholes"""
+        start, end = uniform(lo_hi, 2)
+        return start + (end - start) * uniform((0., 1.), n)
+
+    def router():
+        return jnp.eye(n) + 10 ** uniform(KNOWN_LOG10_ROUTER_SPREAD) * uniform((-1., 1.), n, n)
+
+    excitation_mix = jax.nn.softmax(uniform(KNOWN_EXCITATION_LOGIT, len(EXCITATIONS)))
+    bow_log_tension = uniform(PARALLEL_INIT_TENSION)
+
+    def layer(is_last):
+        log_tension = per_node(PARALLEL_INIT_TENSION)
+        return dict(
+            mass=1e-5 + 10 ** per_node(KNOWN_LOG10_MASS),
+            # every other parameter is drawn independently of the tension, so
+            # sorting it alone is the same as reordering the nodes
+            log_tension=jnp.sort(log_tension) if is_last else log_tension,
+            damping=log_space_damping(per_node(KNOWN_RAW_DAMPING), generator.base_resonance),
+            gain=10 ** per_node(KNOWN_LOG10_GAIN),
+            output_gain=10 ** uniform(KNOWN_LOG10_OUTPUT_GAIN),
+            filter_taps=uniform((-1., 1.), n, n_taps),
+            filters_mix=uniform(KNOWN_FILTERS_MIX, n, 2),
+            force_router=router(),
+            tension_router=router(),
+            excitation_mix=jnp.broadcast_to(excitation_mix, (n, len(EXCITATIONS))),
+            bow_log_tension=jnp.broadcast_to(bow_log_tension, (n,)))
+
+    return dict(
+        forces=random_gaussians(next(keys), generator.to_forces),
+        tension_mod=random_gaussians(next(keys), generator.to_tension_mod),
+        damp_mod=random_gaussians(next(keys), generator.to_damp_mod),
+        layers=[layer(i == n_layers - 1) for i in range(n_layers)],
+        room=uniform((0., 1.), generator.rooms.shape[0]) ** KNOWN_ROOM_EXPONENT,
+        # the dry weight's sign is a convention: flipping both is inaudible
+        room_mix=jnp.stack([uniform((0., 1.)), uniform((-1., 1.))]))
+
+
+def gaussian_cloud_loss(known: Gaussians, est: Gaussians, head: GaussianHead) -> jnp.ndarray:
+    """
+    `parallel_splat.event_cloud_loss`: every known gaussian is paired with a
+    different estimated one, whichever way costs least in total (the Hungarian
+    algorithm), where a pair costs
+
+        known amplitude * (distance in time, channel and spreads)
+            + |known amplitude - estimated amplitude|
+
+    so one paired with a silent known gaussian only has to be silent.
+    Relative to the known gaussians' total amplitude: silence costs 1.
+    """
+    def coords(g: Gaussians) -> jnp.ndarray:
+        """(n_gaussians, 4), each a fraction of its range, times its weight"""
+        def spread(x, lo, hi):
+            return SPREAD_WEIGHT * jnp.log(x / lo) / max(np.log(hi / lo), 1e-8)
+
+        return jnp.stack([
+            g.time_center / head.control_samples,
+            g.channel_center / max(head.n_channels - 1, 1),
+            spread(g.time_spread, head.min_time_spread, head.max_time_spread),
+            spread(g.channel_spread, MIN_CHANNEL_SPREAD, head.max_channel_spread)], axis=-1)
+
+    distance = jnp.abs(coords(known)[:, None] - coords(est)[None]).sum(axis=-1)
+    cost = known.amplitude[:, None] * distance + jnp.abs(known.amplitude[:, None] - est.amplitude[None])
+    rows, columns = optax.assignment.hungarian_algorithm(
+        jnp.nan_to_num(jax.lax.stop_gradient(cost), nan=1e6, posinf=1e6))
+    return cost[rows, columns].sum() / known.amplitude.sum()
+
+
+def compare_instruments(known: dict, est: dict, generator: GaussianParallelGenerator) -> dict:
+    """
+    How far est's parameters are from known's, both as `generator.parameters`
+    returns: a dict of scalars, each a mean (over nodes, layers), so about 1
+    or less once in the neighbourhood, however many nodes there are.  After
+    `parallel_splat.synthetic_example_loss`, nodes are compared in place; but
+    routers by their singular values, as `parallel.instrument_param_loss`
+    does.  Those don't change when channels or nodes are reordered, which can
+    leave an instrument sounding the same.  They don't say which node a route
+    leads to, though: only the reconstruction loss does.
+
+    Left out, since they make no difference to the sound: the first layer's
+    tension router (nothing is routed through it), and the last layer's output
+    gain and the room mix's overall scale (events are normalized).
+    """
+    def l1(a, b):
+        return jnp.abs(a - b)
+
+    def heard_filters(layer):
+        """(n_masses, filter bins): each node's filter as it's heard, unit norm, times its wet weight"""
+        taps = jnp.fft.irfft(jnp.fft.rfft(layer['filter_taps'], axis=-1), n=generator.filter_size, axis=-1)
+        return taps / jnp.sqrt((taps ** 2).sum(axis=-1, keepdims=True) + 1e-8) * layer['filters_mix'][:, 1:]
+
+    def unit(x):
+        return x / jnp.sqrt((x ** 2).sum() + 1e-8)
+
+    def singular_values(router):
+        return jnp.linalg.svd(router, compute_uv=False)
+
+    def router_distance(name):
+        return lambda k, e: l1(singular_values(k[name]), singular_values(e[name])).mean()
+
+    pairs = list(zip(known['layers'], est['layers']))
+
+    def over_layers(f, layer_pairs=pairs):
+        return jnp.stack([f(k, e) for k, e in layer_pairs]).mean()
+
+    terms = dict(
+        # in decades: 0.1 is ~2 semitones
+        tension=over_layers(lambda k, e: l1(k['log_tension'], e['log_tension']).mean()),
+        # likewise, of the fraction *lost* per frame, i.e. of the ring's length
+        damping=over_layers(
+            lambda k, e: l1(jnp.log10(1 - k['damping'] + 1e-8), jnp.log10(1 - e['damping'] + 1e-8)).mean()),
+        mass=over_layers(lambda k, e: l1(k['mass'], e['mass']).mean()),
+        # linear when small, logarithmic when large, as saturation is
+        gain=over_layers(lambda k, e: l1(jnp.arcsinh(k['gain']), jnp.arcsinh(e['gain'])).mean()),
+        filters=over_layers(
+            lambda k, e: l1(k['filters_mix'][:, 0], e['filters_mix'][:, 0]).mean()
+            + jnp.sqrt(((heard_filters(k) - heard_filters(e)) ** 2).sum(axis=-1) + 1e-8).mean()),
+        force_router=over_layers(router_distance('force_router')),
+        excitation=over_layers(
+            lambda k, e: l1(k['excitation_mix'], e['excitation_mix']).sum(axis=-1).mean()
+            + l1(k['bow_log_tension'], e['bow_log_tension']).mean()),
+        room=l1(known['room'], est['room']).mean() + l1(unit(known['room_mix']), unit(est['room_mix'])).mean(),
+        forces=gaussian_cloud_loss(known['forces'], est['forces'], generator.to_forces),
+        tension_mod=gaussian_cloud_loss(known['tension_mod'], est['tension_mod'], generator.to_tension_mod),
+        damp_mod=gaussian_cloud_loss(known['damp_mod'], est['damp_mod'], generator.to_damp_mod))
+    if len(pairs) > 1:
+        terms['fm'] = over_layers(router_distance('tension_router'), pairs[1:]) \
+            + over_layers(lambda k, e: l1(k['output_gain'], e['output_gain']), pairs[:-1])
+    return terms
+
+
+def instrument_params_loss(model: EventAutoencoder, key, batch_size: int):
+    """
+    The --instrument-params task (see the module docstring), on `batch_size`
+    random instruments.
+
+    returns: (the sum of `compare_instruments`' terms, averaged over the
+        batch), and a dict of
+        terms: each of them
+        audio: (batch, n_samples), the known instruments, peak-normalized
+        events: (batch, event_dim), the first frames' event vectors
+    """
+    def example(k):
+        instrument_key, noise_key = jax.random.split(k)
+        known = random_instrument(instrument_key, model.generator)
+        audio = model.generator.synthesize(known, noise_key)
+        audio = jax.lax.stop_gradient(audio / (jnp.abs(audio).max() + 1e-8))
+        _, _, events = model.analyze(model.spectrogram(audio))
+        terms = compare_instruments(known, model.generator.parameters(events[0]), model.generator)
+        return terms, audio, events[0]
+
+    terms, audio, events = jax.vmap(example)(jax.random.split(key, batch_size))
+    terms = {name: value.mean() for name, value in terms.items()}
+    return sum(terms.values()), dict(terms=terms, audio=audio, events=events)
+
+
+# ---------------------------------------------------------------------------
 # training
 
 def build_parser() -> argparse.ArgumentParser:
@@ -600,7 +839,7 @@ def build_parser() -> argparse.ArgumentParser:
     encoder.add_argument('--max-magnitude', type=float, default=50., help='largest event magnitude (L2 norm)')
 
     training = parser.add_argument_group('training')
-    training.add_argument('--batch-size', type=int, default=2, help='ignored in overfit mode')
+    training.add_argument('--batch-size', type=int, default=2, help='ignored in overfit mode, but for --instrument-params')
     training.add_argument('--n-samples', type=int, default=2 ** 17)
     training.add_argument('--samplerate', type=int, default=22050)
     training.add_argument('--n-steps', type=int, default=32, help='events removed per segment')
@@ -610,6 +849,11 @@ def build_parser() -> argparse.ArgumentParser:
     training.add_argument('--ratio-weight', type=float, default=0.3,
                           help="weight of the energy removed relative to the residual's local level, so quiet "
                                'detail counts as much as loud; 0 to leave it out')
+    training.add_argument('--instrument-params', action='store_true',
+                          help='also train on recovering the parameters of random, known instruments, --batch-size '
+                               "of them per step, each alone at the start of a segment, from the first frame's event")
+    training.add_argument('--instrument-params-weight', type=float, default=1.,
+                          help="--instrument-params' weight, relative to the reconstruction loss")
     training.add_argument('--n-random-events', type=int, default=8,
                           help="events in the 'random-events' render: random event vectors, evenly spaced")
     training.add_argument('--lr', type=float, default=1e-4)
@@ -636,6 +880,8 @@ def validate_args(args):
         raise ValueError(f'--control-samples must be from {2 * int(MIN_MOD_TIME_SPREAD)} to --n-samples')
     if args.blur_weight < 0 or args.ratio_weight < 0:
         raise ValueError('--blur-weight and --ratio-weight must not be negative')
+    if args.instrument_params_weight < 0:
+        raise ValueError('--instrument-params-weight must not be negative')
     if not 0 < args.min_magnitude < args.max_magnitude:
         raise ValueError('need 0 < --min-magnitude < --max-magnitude')
 
@@ -697,6 +943,14 @@ def main():
         lambda x: encode_audio(x, samplerate=args.samplerate),
         collection)
     orig_audio, recon_audio, random_audio = audio_loggers
+    if args.instrument_params:
+        known_audio, estimated_audio = instrument_loggers = loggers(
+            ['known-instrument', 'estimated-instrument'],
+            'audio/wav',
+            lambda x: encode_audio(x, samplerate=args.samplerate),
+            collection)
+    else:
+        instrument_loggers = []
     image_loggers = loggers(
         ['residual', 'forces', 'tensionmod', 'dampmod'],
         SupportedContentType.Spectrogram.value,
@@ -707,7 +961,7 @@ def main():
     residual_logger, *control_loggers = image_loggers
 
     serve_conjure(
-        [*audio_loggers, *image_loggers],
+        [*audio_loggers, *instrument_loggers, *image_loggers],
         port=args.port,
         n_workers=1,
         web_components_version='0.0.102')
@@ -726,11 +980,18 @@ def main():
     # the gradient leaves' names, filled in when train_step is traced
     leaf_names = []
 
+    def total_loss(model, batch, key):
+        loss, aux = compute_loss(model, batch, key, args.n_steps, args.blur_weight, args.ratio_weight)
+        if args.instrument_params:
+            params_loss, aux['instrument'] = instrument_params_loss(
+                model, jax.random.fold_in(key, 1), args.batch_size)
+            loss = loss + args.instrument_params_weight * params_loss
+        return loss, aux
+
     @eqx.filter_jit
     def train_step(model, opt_state, batch, key):
         """one step, taken only if the loss and every gradient are finite"""
-        (loss, aux), grads = eqx.filter_value_and_grad(compute_loss, has_aux=True)(
-            model, batch, key, args.n_steps, args.blur_weight, args.ratio_weight)
+        (loss, aux), grads = eqx.filter_value_and_grad(total_loss, has_aux=True)(model, batch, key)
         stats = gradient_statistics(grads, leaf_names)
         taken = jnp.all(stats['leaf_finite']) & jnp.isfinite(loss)
         diagnostics = generator_diagnostics(model.generator, aux['events'])
@@ -748,6 +1009,10 @@ def main():
         frames = (jnp.arange(n) * model.n_frames) // n
         return jax.vmap(model.render)(
             frames, jnp.zeros(n), jnp.ones(n), events, jax.random.split(noise_key, n)).sum(axis=0)
+
+    @eqx.filter_jit
+    def render_event(model, event, key):
+        return model.generator(event, key)
 
     @eqx.filter_jit
     def control_planes(model, event):
@@ -798,13 +1063,22 @@ def main():
             plane = np.asarray(planes[name])[:args.control_samples // 64]
             logger(plane / (plane.max() + 1e-12))
 
+        instrument_line = ''
+        if args.instrument_params:
+            instrument = aux['instrument']
+            known_audio(np.asarray(instrument['audio'][0]))
+            estimated_audio(max_norm(np.asarray(render_event(model, instrument['events'][0], render_key))))
+            terms = {name: float(value) for name, value in instrument['terms'].items()}
+            instrument_line = f'  | instrument params {sum(terms.values()):.3f} (' \
+                + ', '.join(f'{name} {value:.2f}' for name, value in terms.items()) + ')'
+
         distinct = len(np.unique(np.asarray(aux['frames'][0])))
         removed, blurred_removed, ratio_removed = (
             -float(aux[k].sum(axis=-1).mean()) for k in ('losses', 'blurred_losses', 'ratio_losses'))
         print(f'{i} loss {float(loss):.4f}  removed {removed:.3f}'
               + (f'  blurred removed {blurred_removed:.3f}' if args.blur_weight > 0 else '')
               + (f'  ratio removed {ratio_removed:.3f}' if args.ratio_weight > 0 else '')
-              + f'  distinct frames {distinct}/{args.n_steps}' + diagnostics_line)
+              + f'  distinct frames {distinct}/{args.n_steps}' + instrument_line + diagnostics_line)
 
 
 if __name__ == '__main__':
