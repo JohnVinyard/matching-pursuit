@@ -25,7 +25,7 @@ At each of a fixed number of steps:
        responses and a dry/wet mix.  Or
        (`--generator atoms`) a sparse, linear combination of a learned
        dictionary of raw-sample atoms.  Or (`--generator parallel`, see
-       `ParallelGenerator`) `parallel.py`'s whole pipeline: hard-sparse
+       `ParallelGenerator`) `parallel.py`'s whole pipeline: rectified
        control signals driving layers of routed damped harmonic
        oscillators (by default, resonators run per sample, each driven by
        its own mix of strikes, noise and a bowed sawtooth), then a room.  Or (`--generator multires`, see
@@ -618,18 +618,19 @@ class ResonanceGenerator(eqx.Module):
         return p['room_mix'][0] * dry + p['room_mix'][1] * wet
 
 
-def sparse_control(x: jnp.ndarray, n_to_keep: int) -> jnp.ndarray:
+# as `parallel.py`'s: the backward slope of ParallelGenerator's rectified
+# control signals, where they're negative
+STE_RELU_SLOPE = 0.05
+
+
+def ste_relu(x: jnp.ndarray, slope: float) -> jnp.ndarray:
     """
-    `parallel.py`'s `ControlSignalCreator`, followed by its hard `sparsify`:
-    rectify, subtract the mean, rectify again, then keep only the
-    `n_to_keep` largest elements (of the whole plane), zeroing the rest.
-    Gradients reach only the kept elements.
+    `parallel.py`'s: relu forward, leaky relu (with `slope`) backward, so
+    negative inputs come out exactly zero, but still get (scaled) gradient,
+    and can come back
     """
-    x = jnp.abs(x)
-    x = jax.nn.relu(x - x.mean())
-    flat = x.reshape(-1)
-    _, indices = jax.lax.top_k(flat, n_to_keep)
-    return jnp.zeros_like(flat).at[indices].set(flat[indices]).reshape(x.shape)
+    leaky = jax.nn.leaky_relu(x, slope)
+    return leaky + jax.lax.stop_gradient(jax.nn.relu(x) - leaky)
 
 
 def linear_recurrence(a: jnp.ndarray, b: jnp.ndarray) -> jnp.ndarray:
@@ -731,12 +732,12 @@ def log_space_damping(x: jnp.ndarray, base_resonance: float) -> jnp.ndarray:
 # as `parallel.py`'s TENSION_EXPONENT_RANGE: where each node's log10 tension
 # starts
 PARALLEL_INIT_TENSION = (4., 9.)
-# as `parallel.py`'s FM_LAYER_GAIN: how much higher ParallelGenerator's gains
-# start in every layer but the last, which are heard only as FM on the next.
-# For the same peak FM at init, ~0.25 (log10 tension): it needs 15, but the
-# forces here start larger, and at 15 the loudest nodes' FM starts near 1,
-# saturated
-PARALLEL_FM_LAYER_GAIN = 3.
+# as `parallel.py`'s FM_LAYER_GAIN: the scale of ParallelGenerator's starting
+# gains in every layer but the last, which are heard only as FM on the next.
+# At 0.3, the loudest node's FM peaks at ~0.3 (log10 tension) at init.  Lower
+# than parallel's 15, since about half of the rectified forces are active: at
+# 3, it starts at ~0.5 to 1, near saturation, with much larger gradients
+PARALLEL_FM_LAYER_GAIN = 0.3
 
 
 class ParallelLayerHeads(eqx.Module):
@@ -841,11 +842,11 @@ class ParallelGenerator(eqx.Module):
     (`InstrumentAutoencoder`'s decoder), driven by a single event vector.
     A shared MLP trunk turns the event vector into:
 
-        1. sparse control signals, (n_nodes, control_frames) each, for the
+        1. rectified control signals, (n_nodes, control_frames) each, for the
            first `control_frames` frames (of `control_rate` samples) of the
-           event: forces, and tension and damping modulations, each hard-
-           sparsified to its `n_to_keep` largest elements
-           (`sparse_control`),
+           event: forces, and tension and damping modulations.  Zero where
+           the head is negative, though the gradient still gets through
+           (`ste_relu`); nothing else limits how many are active,
         2. for each of `n_layers` layers of `n_nodes` oscillators, the
            layer's definition (`ParallelLayerHeads`): mass, tension, damping,
            gains, low-pass filters, force and tension routing, and (for the
@@ -900,8 +901,7 @@ class ParallelGenerator(eqx.Module):
     n_nodes: int = eqx.field(static=True)
     control_rate: int = eqx.field(static=True)
     control_frames: int = eqx.field(static=True)
-    n_forces: int = eqx.field(static=True)
-    n_modulations: int = eqx.field(static=True)
+    control_slope: float = eqx.field(static=True)
     tension_mod_scale: float = eqx.field(static=True)
     damp_mod_scale: float = eqx.field(static=True)
     filter_size: int = eqx.field(static=True)
@@ -919,8 +919,7 @@ class ParallelGenerator(eqx.Module):
             n_layers: int = 2,
             control_rate: int = 512,
             control_frames: int = 16,
-            n_forces: int = 8,
-            n_modulations: int = 4,
+            control_slope: float = STE_RELU_SLOPE,
             tension_mod_scale: float = 0.1,
             damp_mod_scale: float = -0.3,
             filter_size: int = 256,
@@ -935,12 +934,12 @@ class ParallelGenerator(eqx.Module):
             `control_frames * control_rate` samples (by default 8192, like
             `ResonanceGenerator`'s noise burst); the oscillators ring on for
             the rest of the event
-        n_forces, n_modulations: how many nonzero elements the force and
-            the (each of the) tension/damping modulation planes keep
+        control_slope: the backward slope of the control signals' relu,
+            below zero (see `ste_relu`); 0 is a plain relu
         tension_mod_scale: the tension modulation's scale, in log10 units
         damp_mod_scale: the damping modulation's scale, added to each node's
             per-frame decay multiplier.  Negative, as `parallel.py`'s
-            DAMP_MOD_SCALE: `sparse_control` is non-negative, so the
+            DAMP_MOD_SCALE: the control signals are non-negative, so the
             modulation can only shorten decays, muting a ringing node.  A
             positive scale could only lengthen them, and would run into the
             multiplier's ceiling of 1
@@ -956,8 +955,7 @@ class ParallelGenerator(eqx.Module):
         self.n_nodes = n_nodes
         self.control_rate = control_rate
         self.control_frames = control_frames
-        self.n_forces = n_forces
-        self.n_modulations = n_modulations
+        self.control_slope = control_slope
         self.tension_mod_scale = tension_mod_scale
         self.damp_mod_scale = damp_mod_scale
         self.filter_size = filter_size
@@ -1000,13 +998,13 @@ class ParallelGenerator(eqx.Module):
         shape = (self.n_nodes, self.control_frames)
         pad = ((0, 0), (0, self.n_frames - self.control_frames))
 
-        def control(head, n_to_keep, scale=1.):
-            return jnp.pad(sparse_control(head(h).reshape(shape), n_to_keep) * scale, pad)
+        def control(head, scale=1.):
+            return jnp.pad(ste_relu(head(h).reshape(shape), self.control_slope) * scale, pad)
 
         return dict(
-            forces=control(self.to_forces, self.n_forces),
-            tension_mod=control(self.to_tension_mod, self.n_modulations, self.tension_mod_scale),
-            damp_mod=control(self.to_damp_mod, self.n_modulations, self.damp_mod_scale),
+            forces=control(self.to_forces),
+            tension_mod=control(self.to_tension_mod, self.tension_mod_scale),
+            damp_mod=control(self.to_damp_mod, self.damp_mod_scale),
             layers=[layer(h, self.base_resonance) for layer in self.layers],
             room=jax.nn.softmax(self.to_room(h)),
             room_mix=jax.nn.softmax(self.to_room_mix(h)))
@@ -2566,7 +2564,7 @@ def add_generator_arguments(parser: argparse.ArgumentParser):
                         help="'resonance': enveloped noise -> damped harmonic oscillator resonance -> "
                              "dry/filtered mix -> room -> dry/wet mix; events are --n-samples long. "
                              "'atoms': a sparse sum of dictionary atoms, --atom-size long. "
-                             "'parallel': parallel.py's whole pipeline (sparse control signals driving "
+                             "'parallel': parallel.py's whole pipeline (rectified control signals driving "
                              "layers of routed, modified damped harmonic oscillators, then a room), "
                              "configured by ParallelGenerator's constructor defaults and --parallel-integrator; "
                              "--n-samples long. "
@@ -2710,7 +2708,7 @@ def build_parser(training: bool = True) -> argparse.ArgumentParser:
     parser.add_argument('--wide-patch', type=patch_size, default=(64, 32),
                         help="'patches' only: FRAMES,BINS of the long-duration, narrow-frequency patches "
                              "(default 64,32: ~0.74s x ~340Hz)")
-    parser.add_argument('--information-coeff', type=float, default=0.,
+    parser.add_argument('--information-coeff', type=float, default=0,
                         help='weight of the information-removal loss (each step pushing the residual '
                              'spectrogram toward flat, uniform noise, regardless of scale), alongside '
                              'the energy-removal loss; 0 for energy only')
